@@ -9,6 +9,8 @@ regex fails for models that name their attention differently (e.g. "attention",
 "self_attention"). The fix adds an is_cached_attention_module() fallback pass.
 """
 
+import pytest
+import torch
 import torch.nn as nn
 from compressed_tensors.quantization import (
     QuantizationArgs,
@@ -16,6 +18,7 @@ from compressed_tensors.quantization import (
     apply_quantization_config,
     is_cached_attention_module,
 )
+from pydantic import ValidationError
 from transformers import PretrainedConfig
 
 from llmcompressor.modifiers.quantization.quantization import QuantizationModifier
@@ -126,3 +129,60 @@ def test_attention_module_not_named_self_attn_gets_calibrated():
         assert (
             m.quantization_status == QuantizationStatus.FROZEN
         ), f"Attention module '{name}' was not frozen after end_calibration"
+
+
+def _make_uint8_kv_args(**overrides) -> QuantizationArgs:
+    base = dict(
+        num_bits=8,
+        type="float",
+        strategy="channel",
+        symmetric=True,
+        scale_dtype=torch.uint8,
+    )
+    base.update(overrides)
+    return QuantizationArgs(**base)
+
+
+def test_kv_cache_scheme_uint8_power_of_2_valid():
+    """uint8 (power-of-2) kv_cache_scheme passes validation when
+    float type, 8 data bits, and symmetric quantization are used."""
+    modifier = QuantizationModifier(
+        targets=["Linear"],
+        kv_cache_scheme=_make_uint8_kv_args(),
+    )
+
+    assert modifier.kv_cache_scheme is not None
+    assert modifier.kv_cache_scheme.scale_dtype == torch.uint8
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"type": "int"},
+        {"num_bits": 4},
+        {"symmetric": False},
+    ],
+)
+def test_kv_cache_scheme_uint8_power_of_2_rejects_invalid(overrides):
+    """uint8 kv_cache_scheme with non-float type, non-8 bits, or asymmetric
+    quantization is rejected early with a descriptive error."""
+    with pytest.raises(ValidationError, match="power-of-2"):
+        QuantizationModifier(
+            targets=["Linear"],
+            kv_cache_scheme=_make_uint8_kv_args(**overrides),
+        )
+
+
+def test_kv_cache_scheme_without_uint8_scale_dtype_unchanged():
+    """kv_cache_scheme without uint8 scale dtype passes validation unchanged."""
+    modifier = QuantizationModifier(
+        targets=["Linear"],
+        kv_cache_scheme=QuantizationArgs(
+            num_bits=8,
+            type="float",
+            strategy="channel",
+        ),
+    )
+
+    assert modifier.kv_cache_scheme is not None
+    assert modifier.kv_cache_scheme.scale_dtype is None

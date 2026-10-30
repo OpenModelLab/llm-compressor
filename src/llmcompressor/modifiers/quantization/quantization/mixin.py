@@ -16,6 +16,7 @@ from compressed_tensors.quantization import (
     QuantizationConfig,
     QuantizationScheme,
     QuantizationStatus,
+    QuantizationType,
     apply_quantization_config,
     disable_quantization,
     enable_quantization,
@@ -190,6 +191,27 @@ class QuantizationMixin(HooksMixin):
                 )
             if not isinstance(value[key], str):
                 raise ValueError(f"Observer value for '{key}' must be a string")
+
+        return value
+
+    @field_validator("kv_cache_scheme")
+    def validate_kv_cache_scheme(
+        cls, value: QuantizationArgs | None
+    ) -> QuantizationArgs | None:
+        if value is None:
+            return value
+
+        if value.scale_dtype == torch.uint8:
+            if (
+                value.type != QuantizationType.FLOAT.value
+                or value.num_bits != 8
+                or not value.symmetric
+            ):
+                raise ValueError(
+                    "kv_cache_scheme with scale_dtype=uint8 encodes power-of-2 "
+                    "(E8M0) scale exponents and requires float type, 8 data "
+                    "bits, and symmetric quantization"
+                )
 
         return value
 

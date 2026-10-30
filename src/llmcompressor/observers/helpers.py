@@ -143,10 +143,29 @@ def _flatten_attention(value: torch.Tensor, args: QuantizationArgs):
         raise ValueError("Token quantization cannot be applied to attention")
 
     if args.strategy == QuantizationStrategy.CHANNEL:
-        raise ValueError("Channel quantization cannot be applied to attention")
+        # (batch_size * seq_len, num_heads * head_dim, 1, 1)
+        return (
+            value.transpose(1, 2)
+            .flatten(0, 1)
+            .flatten(-2, -1)
+            .unsqueeze(-1)
+            .unsqueeze(-1)
+        )
 
-    if args.strategy in (QuantizationStrategy.GROUP, QuantizationStrategy.TENSOR_GROUP):
+    if args.strategy == QuantizationStrategy.GROUP:
         raise ValueError("Group quantization cannot be applied to attention")
+
+    if args.strategy == QuantizationStrategy.TENSOR_GROUP:
+        group_size = args.group_size
+        head_dim = value.size(-1)
+        if head_dim % group_size != 0:
+            raise ValueError(
+                f"Tensor group quantization of attention requires head_dim "
+                f"{head_dim} to be divisible by group_size {group_size}"
+            )
+        # (batch_size * seq_len, num_heads, head_dim / group_size, group_size)
+        flattened = value.transpose(1, 2).flatten(0, 1)
+        return flattened.reshape(*flattened.shape[:-1], -1, group_size)
 
     if args.strategy == QuantizationStrategy.BLOCK:
         raise ValueError("Block quantization cannot be applied to attention")
