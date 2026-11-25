@@ -56,7 +56,7 @@ def test_python_recipe_and_loading(monkeypatch):
     assert modifier.scheme == "W8A8"
     assert modifier.step == example.STEP
     assert len(modifier.targets) == 5
-    weights = modifier.resolved_config.config_groups["group_0"].weights
+    weights = modifier.resolve_quantization_config().config_groups["group_0"].weights
     assert weights.observer == "ssz"
 
 
