@@ -99,9 +99,7 @@ def test_missing_expert_projection_fails_before_quantization(tmp_path):
     model = tiny_model(tmp_path)
     del model.model.language_model.layers[1].mlp.experts[1].up_proj
     with pytest.raises(ValueError, match="Incomplete MLP scope"):
-        example_module().quantize_mlp(
-            model, tiny_tokenizer(), step=3, strict_recipe=True
-        )
+        example_module().quantize_mlp(model, tiny_tokenizer(), step=3)
     assert all(
         getattr(module, "quantization_scheme", None) is None
         for module in model.modules()

@@ -9,15 +9,13 @@ import pytest
 import torch
 from compressed_tensors.compressors import ModelCompressor
 from compressed_tensors.compressors.pack_quantized.helpers import (
-    pack_to_int32,
     unpack_from_int32,
 )
 from compressed_tensors.quantization import (
-    QuantizationConfig,
     apply_quantization_config,
 )
 from safetensors import safe_open
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import (
@@ -236,36 +234,6 @@ def test_moe_checkpoint_and_reload(tmp_path, monkeypatch, expert_format):
     for name in norms:
         assert torch.equal(state[name], original[name]), name
 
-    if not packed_experts:
-        # Existing large checkpoints can be repacked without running SSZ again.
-        # Reverse conversion must recover every tensor exactly, not just logits.
-        converter = _load_example(EXAMPLE.with_name("repack_ssz_checkpoint.py"))
-        packed_dir = tmp_path / "packed"
-        restored_dir = tmp_path / "restored"
-        converter.repack_checkpoint(output, packed_dir)
-        packed_state = load_file(packed_dir / "model.safetensors")
-        expected_state = load_file(output / "model.safetensors")
-        for name, tensor in expected_state.items():
-            if ".mlp.experts." in name and name.endswith(".weight"):
-                prefix = name.removesuffix(".weight")
-                codes = unpack_from_int32(
-                    packed_state[prefix + ".weight_packed"], 4, tensor.shape
-                )
-                assert torch.equal(codes, tensor), name
-            else:
-                assert torch.equal(packed_state[name], tensor), name
-        converter.repack_checkpoint(packed_dir, restored_dir, "int-quantized")
-        restored = load_file(restored_dir / "model.safetensors")
-        assert restored.keys() == expected_state.keys()
-        for name, tensor in expected_state.items():
-            assert restored[name].dtype == tensor.dtype, name
-            assert torch.equal(restored[name], tensor), name
-        restored_q = json.loads((restored_dir / "config.json").read_text())[
-            "quantization_config"
-        ]
-        assert restored_q["format"] == "int-quantized"
-        assert restored_q["config_groups"] == quant_config["config_groups"]
-
 
 def test_rejects_overwriting_source(monkeypatch):
     example = _load_example()
@@ -306,86 +274,3 @@ def test_explicit_device_and_auto_selection(monkeypatch):
     assert example.get_calibration_device() == torch.device("cpu")
     monkeypatch.setattr(example, "CALIBRATION_DEVICE", "auto")
     assert example.get_calibration_device() == torch.device("cuda:0")
-
-
-def _storage_config(format):
-    return QuantizationConfig(
-        format=format,
-        quantization_status="compressed",
-        config_groups={
-            "experts": {
-                "targets": ["Linear"],
-                "format": format,
-                "weights": {"num_bits": 4, "strategy": "channel", "observer": "ssz"},
-                "input_activations": {
-                    "num_bits": 8,
-                    "strategy": "token",
-                    "dynamic": True,
-                },
-            }
-        },
-    )
-
-
-def test_storage_preserves_signed_codes_and_tail_padding():
-    converter = _load_example(EXAMPLE.with_name("repack_ssz_checkpoint.py"))
-    codes = (torch.arange(57).reshape(3, 19) % 16 - 8).to(torch.int8)
-    tensors = {"expert.weight": codes, "expert.weight_scale": torch.ones(3, 1)}
-    pack = converter.SSZIntegerStorageConverter(
-        _storage_config("int-quantized"), tensors, "pack-quantized"
-    )
-    packed = pack.process(tensors)
-    assert packed["expert.weight_packed"].is_contiguous()
-    unpack = converter.SSZIntegerStorageConverter(
-        _storage_config("pack-quantized"), packed, "int-quantized"
-    )
-    restored = unpack.process(packed)
-    assert torch.equal(restored["expert.weight"], codes)
-    assert restored["expert.weight_scale"] is tensors["expert.weight_scale"]
-    assert torch.equal(tensors["expert.weight"], codes)  # Input was not mutated.
-    for invalid in (-9, 8):
-        with pytest.raises(ValueError, match="outside"):
-            pack.process({**tensors, "expert.weight": torch.full_like(codes, invalid)})
-
-
-def test_unpack_resolves_shape_in_another_shard(tmp_path):
-    converter = _load_example(EXAMPLE.with_name("repack_ssz_checkpoint.py"))
-    source, output = tmp_path / "packed", tmp_path / "unpacked"
-    source.mkdir()
-    config = _storage_config("pack-quantized")
-    (source / "config.json").write_text(
-        json.dumps({"quantization_config": config.model_dump(mode="json")})
-    )
-    codes = (torch.arange(57).reshape(3, 19) % 16 - 8).to(torch.int8)
-    save_file(
-        {"expert.weight_packed": pack_to_int32(codes, 4).contiguous()},
-        source / "model-00001-of-00002.safetensors",
-    )
-    save_file(
-        {
-            "expert.weight_shape": torch.tensor(codes.shape),
-            "expert.weight_scale": torch.ones(3, 1, dtype=torch.bfloat16),
-        },
-        source / "model-00002-of-00002.safetensors",
-    )
-    (source / "model.safetensors.index.json").write_text(
-        json.dumps(
-            {
-                "metadata": {},
-                "weight_map": {
-                    "expert.weight_packed": "model-00001-of-00002.safetensors",
-                    "expert.weight_shape": "model-00002-of-00002.safetensors",
-                    "expert.weight_scale": "model-00002-of-00002.safetensors",
-                },
-            }
-        )
-    )
-    converter.repack_checkpoint(source, output, "int-quantized")
-    saved = {}
-    for shard in output.glob("*.safetensors"):
-        saved.update(load_file(shard))
-    assert torch.equal(saved["expert.weight"], codes)
-    assert "expert.weight_shape" not in saved
-    index = json.loads((output / "model.safetensors.index.json").read_text())
-    assert set(index["weight_map"]) == set(saved)
-    assert index["metadata"]["total_size"] == sum(v.nbytes for v in saved.values())

@@ -36,7 +36,6 @@ offline KV-cache scales. Keep evaluation sampling settings explicit: the saved
 GLM generation configuration enables sampling when inherited sampling fields
 are present so that Transformers strict save validation succeeds.
 
-The separate `qwen3_6_moe_ssz_example.py` and `repack_ssz_checkpoint.py` tools
-remain available for their respective model and integer-storage workflows.
+The separate `qwen3_6_moe_ssz_example.py` entrypoint remains available for Qwen MoE quantization.
 The GLM model-free, AWQ, GPTQ and SSZ-only experiment entrypoints have been
 retired. Their still-used helper functions now live in the main entrypoint.
