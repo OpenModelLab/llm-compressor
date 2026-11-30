@@ -7,12 +7,12 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+from llmcompressor.modeling.glm5_next.model import Glm53RecipeModel
+
 
 @pytest.fixture
-def modules(monkeypatch):
-    folder = Path(__file__).resolve().parents[4] / "examples/quantization_w4a8_int8"
-    monkeypatch.syspath_prepend(str(folder))
-    import glm53_flash_w4a8c8_quarot_flex_ssz_example as calibration
+def modules():
+    from llmcompressor.modeling.glm5_next import calibration
 
     path = Path(__file__).with_name("test_glm53_flash_preprocessing.py")
     spec = importlib.util.spec_from_file_location("glm53_calibration_fixture", path)
@@ -120,11 +120,13 @@ def test_mtp_load_uses_independent_backbone_copies_and_rejects_missing_weights(
     for suffix in ("embed_tokens.weight", "shared_head.head.weight"):
         tensors.pop(f"{prefix}.{suffix}")
     save_file(tensors, shard, metadata={"format": "pt"})
-    restored = calibration.load_recipe_model(
-        source,
-        torch.float32,
-        device_map={"": "cpu"},
-    )
+    from llmcompressor.utils import load_context
+
+    with load_context(Glm53RecipeModel, load_mtp=False):
+        restored = Glm53RecipeModel.from_pretrained(
+            source, dtype=torch.float32, device_map={"": "cpu"}
+        )
+    restored.prepare_calibration_weights()
     layer = restored.model.language_model.layers[2]
     for duplicate, original in (
         (layer.embed_tokens, restored.model.language_model.embed_tokens),
@@ -139,18 +141,17 @@ def test_mtp_load_uses_independent_backbone_copies_and_rejects_missing_weights(
     tensors.pop(f"{prefix}.eh_proj.weight")
     save_file(tensors, shard, metadata={"format": "pt"})
     with pytest.raises(ValueError, match="Incomplete recipe checkpoint"):
-        calibration.load_recipe_model(
-            source,
-            torch.float32,
-            device_map={"": "cpu"},
-        )
+        with load_context(Glm53RecipeModel, load_mtp=False):
+            broken = Glm53RecipeModel.from_pretrained(
+                source, dtype=torch.float32, device_map={"": "cpu"}
+            )
+        broken.prepare_calibration_weights()
 
 
 def test_mtp_rotated_float_roundtrip_and_input_construction(tmp_path, modules):
     calibration, fixtures = modules
-    from glm53_flash_w4a8c8_quarot_flex_ssz_example import Glm53QuaRotModifier
-
     from llmcompressor import oneshot
+    from llmcompressor.modifiers.transform.quarot.glm5_next import Glm53QuaRotModifier
 
     model, helper = fixtures.tiny_glm(tmp_path, with_mtp=True)
     # Use the same head/embed aliases as a production source checkpoint.
@@ -189,7 +190,7 @@ def test_mtp_rotated_float_roundtrip_and_input_construction(tmp_path, modules):
     model.save_pretrained(output)
     # Loading transformed float weights must preserve the separately folded MTP
     # head/embed, instead of copying the backbone again as for a raw source.
-    restored = calibration.Glm53RecipeModel.from_pretrained(output).eval()
+    restored = Glm53RecipeModel.from_pretrained(output).eval()
     with calibration.calibration_graph(restored), torch.no_grad():
         hidden = restored(**batch)
         mtp = restored.model.language_model.layers[2]

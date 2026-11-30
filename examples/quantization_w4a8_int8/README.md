@@ -6,9 +6,10 @@ forward-calibrated norm-linear FlexSmooth, dense/shared INT8 MinMax and routed
 INT4 SSZ through native `oneshot` and compressed-tensors export. Its calibration
 model includes native image embeddings and a single-step MTP predictor.
 
-The entrypoint contains the GLM calibration model, image/MTP loading,
-rotation and smoothing adapters, strict weight observers, input processing and
-CT export auditing. It does not depend on sibling GLM helper files.
+The example configures paths, loads the model/data and declares the complete
+recipe inline: three target regexes, weight/activation formats, observers and
+the rotation/smoothing modifiers. It calls native `oneshot` and
+`model.save_pretrained` directly; no custom recipe class or entrypoint is used.
 See [the full recipe guide](README_quarot_flex_ssz.md) for calibration contracts,
 raw-text comparisons, MTP handling and verification boundaries.
 
@@ -45,4 +46,26 @@ are present so that Transformers strict save validation succeeds.
 
 The separate `qwen3_6_moe_ssz_example.py` entrypoint remains available for Qwen MoE quantization.
 The GLM model-free, AWQ, GPTQ and SSZ-only experiment entrypoints have been
-retired. Their still-used helper functions now live in the main entrypoint.
+retired. The current implementation is organized as follows:
+
+| Responsibility | Framework module under `src/llmcompressor/` |
+| --- | --- |
+| Model loading and single-step MTP | `modeling/glm5_next/model.py` |
+| Temporary calibration forwards | `modeling/glm5_next/calibration.py` |
+| GLM transform topology and parameter references | `modeling/glm5_next/transforms.py` |
+| GLM QuaRot lifecycle | `modifiers/transform/quarot/glm5_next.py` |
+| GLM FlexSmooth lifecycle | `modifiers/transform/flex_smooth/glm5_next.py` |
+| Architecture-independent strict weight observers | `observers/strict.py` |
+| HF text/image calibration inputs | `datasets/calibration.py` |
+| CT metadata and export checks | `transformers/compression/glm53.py` |
+
+The five native `oneshot` calls stay visible in the example, preserving rotation,
+collection and quantization lifecycle boundaries. After native compressed save,
+`finalize_export` retains all three groups and serving target aliases.
+
+A target regex selects a module; it cannot fold a norm, compensate every branch
+of a rotation, construct MTP inputs or define a calibration forward. The GLM
+model/transform modules implement those operations. The current generic QuaRot
+and FlexSmooth implementations do not cover this full GLM53 topology and MTP
+contract, so replacing the adapters with generic modifier names would change
+the quantization workflow. The recipe itself contains configuration only.

@@ -2,28 +2,25 @@
 
 import copy
 import json
-from pathlib import Path
 
 import pytest
 import torch
 from safetensors.torch import save_file
 
 
-@pytest.fixture(autouse=True)
-def example_path(monkeypatch):
-    folder = Path(__file__).resolve().parents[4] / "examples/quantization_w4a8_int8"
-    monkeypatch.syspath_prepend(str(folder))
-
-
 def repair_module():
-    import glm53_flash_w4a8c8_quarot_flex_ssz_example as example
+    from llmcompressor.transformers.compression import glm53 as export
 
-    return example
+    return export
 
 
 @pytest.fixture
 def checkpoint(tmp_path):
-    groups = repair_module().strict_groups(2, 50)
+    from tests.llmcompressor.entrypoints.model_free.test_glm53_flash_helpers import (
+        configured_groups,
+    )
+
+    groups = configured_groups(tmp_path)
     config = dict(
         text_config=dict(num_hidden_layers=2),
         quantization_config=dict(

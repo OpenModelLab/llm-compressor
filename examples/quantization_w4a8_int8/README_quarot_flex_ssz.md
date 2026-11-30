@@ -1,6 +1,6 @@
 # GLM53 QuaRot + FlexSmooth + SSZ W4A8
 
-完整入口：`glm53_flash_w4a8c8_quarot_flex_ssz_example.py`。使用已有 oneshot、Hadamard、FlexSmooth 搜索、observer 生命周期和 CT 保存；拓扑适配和严格数值 observer 均在该入口中，不修改框架源码，不依赖其他量化框架。
+完整入口：`glm53_flash_w4a8c8_quarot_flex_ssz_example.py`。example 仅配置路径、加载模型和校准数据、声明 recipe、调用量化、保存。模型校准图、MTP、拓扑适配和严格 observer 已接入框架，复用已有 oneshot、Hadamard、FlexSmooth 搜索、observer 生命周期和 CT 保存，不依赖其他量化框架。模块位置见 [README](README.md)。
 
 五阶段顺序固定：
 
@@ -58,16 +58,26 @@ messages JSONL，图片路径相对 JSONL 所在目录。由当前入口直接�
 messages 模式使用 seed=42 的确定性排序；这是
 独立于原 raw 文本的校准实验，五阶段算法不变。
 
-运行脚本直接执行量化，不提供预览或仅检查模式。源、输出、offload 目录须相互独立，后两者使用新目录，由使用者配置，脚本不再校验这些参数。模型校准、预处理、量化和 CT 审计实现均已合并到主入口；同步该 example 即可，仍需安装配套的 llm-compressor、compressed-tensors 和 Transformers。
+运行脚本直接执行量化，不提供预览或仅检查模式。源、输出、offload 目录须相互独立，后两者使用新目录，由使用者配置，脚本不再校验这些参数。需要同步本次配套的 llm-compressor 框架模块并安装，不能仅复制 example 到旧版本；compressed-tensors 和 Transformers 要求不变。
+
+配方直接在 example 中声明：`config_groups` 包含 dense/routed/shared 三组正则、位宽、激活格式和 observer，`recipe` 是普通的 modifier 字典。没有 `Glm53W4A8Recipe` 类或专用 entrypoint，也不从框架函数生成 recipe。example 分别调用原生 oneshot，保留原有五阶段生命周期边界。保存使用 `model.save_pretrained(..., save_compressed=True)`，随后调用导出适配器保留三组 CT 元数据和推理端匹配规则。
+
+数据读取位于通用 `datasets/calibration.py`，严格权重量化 observer 位于 `observers/strict.py`。GLM 专用模块仅承担真实的模型行为：MTP 参数注册与加载收尾、临时校准前向、旋转/平滑拓扑及 CT 命名空间检查。正则只能选择层，不能完成 norm 折叠、共享消费者补偿、MTP 输入构造或改变校准前向；当前通用 QuaRot/FlexSmooth 尚不能直接覆盖这些行为，因此保留相应适配，不用名称替换冒充实现等价。
+
+拓扑与裸参数访问集中在 `modeling/glm5_next/transforms.py`。两个 modifier 的生命周期分别位于 `modifiers/transform/quarot/glm5_next.py` 和 `modifiers/transform/flex_smooth/glm5_next.py`，由原生 modifier 工厂发现；算法目录顶层不再放混合模型模块。此调整仅改变代码位置，保留 modifier 名称、recipe 内容、数值计算与导出契约。
 
 FlexSmooth 始终执行严格 full-tensor 搜索，不提供分块选项。相对旧分块实现，峰值内存可能增加；OOM 不会自动改为近似搜索或丢弃 token。所有设备统一使用原生 `load_context` 加载和转换 MoE。
 
 ## 保存与验收
 
-- 仅输出阶段开始、结束、耗时和最终保存路径；不生成详细校准报告、输入/源码哈希、旋转矩阵或平滑尺度诊断文件，不缓存逐层搜索诊断数据。
+- 使用框架默认进度输出；不生成详细校准报告、输入/源码哈希、旋转矩阵或平滑尺度诊断文件，不缓存逐层搜索诊断数据。
 - 离线变换已折叠进正常权重和 norm gain。导出直接写入本次配方的 dense/routed/shared 三组配置及 HF、推理端命名空间，随后只读检查实际 tensor、scale、量化配置和投影范围；不再推断或修复任意旧产物，也不生成配置备份。KV 由服务动态量化，保留 `--kv-cache-dtype int8` 及相应 indexer INT8 配置。
 - sampling 保存 guard 在 top_p/temperature 非 None 且 do_sample=false 时设 true，保留原值，也覆盖中性默认值。评测请求必须显式指定采样设置。
 - 输出 config.architectures 恢复为标准 `Glm5NextForConditionalGeneration`，不要求推理端导入本示例模型类；MTP 位于 `model.language_model.layers.<num_hidden_layers>`，没有重复 `mtp.*` 权重子树。
 - 有 MTP 时，真实 checkpoint 包含 `rot.weight = Qᵀ diag(原最终norm gamma) Q`，config 的 `is_rot_used=true` 供后端在 MTP hnorm 前应用；这是实际模型权重，继续保留。
 
 本地验证覆盖文本/图像浮点 logits、保存重载、真实 sequential 校准、完整示例执行、FP32/BF16 权重经 oneshot/CT 导出后 scale/整数码逐值检查。真实全模型 NPU、稀疏检索、SFA 吸收、动态 C8、TP/EP、graph 与任务精度仍须目标机器验收，不能仅从 shape 推断通过。
+
+本次为结构迁移，基线为 `15bbe60b411a92ba39fd224851d153d42492f35f` 的同名 example。旋转空间、校准前向、full-tensor 搜索、存储 dtype 的 SSZ 拟合、量化范围及五阶段顺序保持原实现。图文 256 条仍是数据扩展；上述 BF16 down projection 边界说明继续适用。
+
+本次回归为 87 项通过、5 项因缺少 torchvision 跳过，覆盖 example 中的原生 oneshot/保存流程、GLM 校准/变换/导出、modifier 工厂发现与配方重载，以及通用 SSZ。此前独立对比 24 组 FP32/BF16/FP16、INT4/INT8、MinMax/SSZ 设置，scale 与整数码逐位一致；本次未改这些数学核。全模型 NPU 或任务精度仍需目标环境验收。
