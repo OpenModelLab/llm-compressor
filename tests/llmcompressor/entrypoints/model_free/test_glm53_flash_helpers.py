@@ -1,6 +1,5 @@
 """Shared tiny GLM fixtures and current recipe input/scope checks."""
 
-import importlib.util
 import json
 import re
 from pathlib import Path
@@ -16,17 +15,13 @@ def example_path(monkeypatch):
 
 
 def example_module():
-    path = Path(__file__).resolve().parents[4] / (
-        "examples/quantization_w4a8_int8/glm53_flash_w4a8c8_quarot_flex_ssz_example.py"
-    )
-    spec = importlib.util.spec_from_file_location("glm_recipe_example", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    import glm53_flash_w4a8c8_quarot_flex_ssz_example as example
+
+    return example
 
 
 def test_config_keeps_mlp_scope_and_excludes_unloaded_mtp():
-    from glm53_flash_quantization import make_config_groups
+    from glm53_flash_w4a8c8_quarot_flex_ssz_example import make_config_groups
 
     groups = make_config_groups(2)
     for group in groups.values():

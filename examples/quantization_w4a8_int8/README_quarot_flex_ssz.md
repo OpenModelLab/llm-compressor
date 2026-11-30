@@ -54,7 +54,7 @@ messages JSONL，图片路径相对 JSONL 所在目录。由当前入口直接�
 包含像素 tensor 的全输入哈希。messages 模式使用 seed=42 的确定性排序；这是
 独立于原 raw 文本的校准实验，五阶段算法不变。
 
-源、输出、offload 目录须相互独立，后两者使用新目录。同步入口时也须同步 `glm53_flash_calibration.py`、`glm53_flash_preprocessing.py`、`glm53_flash_quantization.py`和 `glm53_flash_ct_config.py`。
+源、输出、offload 目录须相互独立，后两者使用新目录。模型校准、预处理、量化和 CT 审计实现均已合并到主入口；同步该 example 即可，仍需安装配套的 llm-compressor、compressed-tensors 和 Transformers。
 
 不传 `--flex-loss-chunk-tokens`：完整入口已切换严格 full-tensor 搜索，显式分块参数会报错。相对旧分块实现，峰值内存可能增加；OOM 不会自动改为近似搜索或丢弃 token。`--linearize-after-load` 是显式加载兼容选项，不是默认路径的验收证明。
 

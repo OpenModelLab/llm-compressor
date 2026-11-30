@@ -14,8 +14,8 @@ from safetensors.torch import load_file
 def example_modules(monkeypatch):
     folder = Path(__file__).resolve().parents[4] / "examples/quantization_w4a8_int8"
     monkeypatch.syspath_prepend(str(folder))
-    import glm53_flash_preprocessing as preprocessing
     import glm53_flash_w4a8c8_quarot_flex_ssz_example as example
+    import glm53_flash_w4a8c8_quarot_flex_ssz_example as preprocessing
 
     return preprocessing, example
 
@@ -36,7 +36,7 @@ def tiny_glm(tmp_path, *, with_mtp=False):
     config.text_config.index_kpool_compress = True
     config.text_config.num_nextn_predict_layers = int(with_mtp)
     if with_mtp:
-        from glm53_flash_calibration import Glm53RecipeModel
+        from glm53_flash_w4a8c8_quarot_flex_ssz_example import Glm53RecipeModel
 
         model = Glm53RecipeModel(config)
     else:
@@ -305,10 +305,6 @@ def test_actual_cli_writes_five_stage_manifest(
     assert report["completion_status"] == "complete"
     assert set(report["script_sha256"]) == {
         "glm53_flash_w4a8c8_quarot_flex_ssz_example.py",
-        "glm53_flash_preprocessing.py",
-        "glm53_flash_calibration.py",
-        "glm53_flash_quantization.py",
-        "glm53_flash_ct_config.py",
     }
     assert report["algorithm_chain_complete"] is True
     assert report["full_reference_recipe"] is False
@@ -337,7 +333,7 @@ def test_actual_cli_writes_five_stage_manifest(
         assert payload["rot.weight"].shape == (32, 32)
         config = json.loads((output / "config.json").read_text())
         assert config["quantization_config"]["is_rot_used"] is True
-        from glm53_flash_ct_config import _matches
+        from glm53_flash_w4a8c8_quarot_flex_ssz_example import _matches
 
         assert _matches(
             "model.layers.2.mlp.experts.0.up_proj",
@@ -396,7 +392,7 @@ def test_streamed_search_keeps_global_statistics_and_native_grid(example_modules
 def test_calibration_precheck_does_not_load_model_weights(
     tmp_path, example_modules, monkeypatch, capsys
 ):
-    import glm53_flash_calibration as loader_module
+    import glm53_flash_w4a8c8_quarot_flex_ssz_example as loader_module
     from transformers import AutoProcessor
 
     _, example = example_modules
@@ -442,8 +438,11 @@ def test_weight_qparams_codes_survive_native_ct_export(
     tmp_path, example_modules, dtype
 ):
     from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
-    from glm53_flash_quantization import weight_qparams
-    from glm53_flash_w4a8c8_quarot_flex_ssz_example import quantize_mlp, validate_export
+    from glm53_flash_w4a8c8_quarot_flex_ssz_example import (
+        quantize_mlp,
+        validate_export,
+        weight_qparams,
+    )
 
     _, example = example_modules
     model, helper = tiny_glm(tmp_path)

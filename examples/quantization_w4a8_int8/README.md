@@ -6,16 +6,9 @@ forward-calibrated norm-linear FlexSmooth, dense/shared INT8 MinMax and routed
 INT4 SSZ through native `oneshot` and compressed-tensors export. Its calibration
 model includes native image embeddings and a single-step MTP predictor.
 
-| File | Responsibility |
-| --- | --- |
-| `glm53_flash_w4a8c8_quarot_flex_ssz_example.py` | CLI, input processing, scope checks, three quantization phases, generation config guard and export/report orchestration |
-| `glm53_flash_calibration.py` | Calibration model, image insertion, MTP construction and loading checks |
-| `glm53_flash_preprocessing.py` | GLM topology, offline rotations and FlexSmooth integration |
-| `glm53_flash_quantization.py` | Three-group recipe and strict symmetric MinMax/SSZ weight observers |
-| `glm53_flash_ct_config.py` | Audit and repair of CT metadata against actual checkpoint tensors |
-
-Keep these five files together. The main entrypoint owns its data and execution
-helpers directly and does not import functions from other example entrypoints.
+The entrypoint contains the GLM calibration model, image/MTP loading,
+rotation and smoothing adapters, strict weight observers, input processing and
+CT export auditing. It does not depend on sibling GLM helper files.
 See [the full recipe guide](README_quarot_flex_ssz.md) for calibration contracts,
 raw-text comparisons, MTP handling and verification boundaries.
 
@@ -46,4 +39,4 @@ are present so that Transformers strict save validation succeeds.
 The separate `qwen3_6_moe_ssz_example.py` and `repack_ssz_checkpoint.py` tools
 remain available for their respective model and integer-storage workflows.
 The GLM model-free, AWQ, GPTQ and SSZ-only experiment entrypoints have been
-retired. Their still-used helper functions now live in the files listed above.
+retired. Their still-used helper functions now live in the main entrypoint.
