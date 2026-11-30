@@ -112,6 +112,10 @@ def test_real_quarot_flex_ssz_lifecycles_and_ct_export(tmp_path, example_modules
     )
     assert set(matrices) == {"rot", "rot_b_proj", "rot_uv", "rot_kv_b_proj"}
     assert len(diagnostics) == 3  # KDA input, DSA input, DSA q_a norm
+    assert all(
+        details["search_execution"] == "full-tensor" for details in diagnostics.values()
+    )
+    assert all(details["loss_chunk_tokens"] is None for details in diagnostics.values())
     assert all(details["tokens_used"] == 8 for details in diagnostics.values())
     assert all(
         len(details["alpha_losses"]) == len(details["beta_losses"]) == 21
@@ -361,34 +365,6 @@ def test_actual_cli_writes_five_stage_manifest(
     )
 
 
-def test_streamed_search_keeps_global_statistics_and_native_grid(example_modules):
-    from llmcompressor.modifiers.transform.flex_smooth.search import search_alpha_beta
-
-    preprocessing, _ = example_modules
-    generator = torch.Generator().manual_seed(92)
-    activations = torch.randn(13, 8, generator=generator)
-    activations[-1, -1] *= 50
-    weights = torch.randn(12, 8, generator=generator)
-    expected = search_alpha_beta(activations, weights)
-    actual, amax = preprocessing.streamed_flex_search(
-        [activations[:3], activations[3:8], activations[8:]], weights, 4
-    )
-    torch.testing.assert_close(amax, activations.abs().amax(0), rtol=0, atol=0)
-    torch.testing.assert_close(
-        torch.tensor(actual.alpha_losses),
-        torch.tensor(expected.alpha_losses),
-        rtol=2e-5,
-        atol=1e-7,
-    )
-    torch.testing.assert_close(
-        torch.tensor(actual.beta_losses),
-        torch.tensor(expected.beta_losses),
-        rtol=2e-5,
-        atol=1e-7,
-    )
-    assert (actual.alpha, actual.beta) == (expected.alpha, expected.beta)
-
-
 def test_calibration_precheck_does_not_load_model_weights(
     tmp_path, example_modules, monkeypatch, capsys
 ):
@@ -457,7 +433,7 @@ def test_weight_qparams_codes_survive_native_ct_export(
         ):
             bits, method = (4, "ssz") if ".experts." in name else (8, "minmax")
             expected[name] = weight_qparams(module.weight, bits, method, step=3)
-    scope = quantize_mlp(model, helper.tiny_tokenizer(), step=3, strict_recipe=True)
+    scope = quantize_mlp(model, helper.tiny_tokenizer(), step=3)
     output = tmp_path / "reference-ct"
     model.save_pretrained(output, save_compressed=True)
     validate_export(output, scope, repair=True)

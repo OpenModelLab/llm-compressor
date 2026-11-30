@@ -174,7 +174,7 @@ def test_mtp_rotated_float_roundtrip_and_input_construction(tmp_path, modules):
     oneshot(
         model=model,
         processor=helper.tiny_tokenizer(),
-        recipe=Glm53QuaRotModifier(strict_recipe=True),
+        recipe=Glm53QuaRotModifier(),
         pipeline="datafree",
         tie_word_embeddings=False,
     )

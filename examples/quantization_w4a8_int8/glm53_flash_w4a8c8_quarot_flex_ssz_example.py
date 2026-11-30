@@ -39,7 +39,7 @@ from compressed_tensors.offload import (
 )
 from compressed_tensors.quantization import QuantizationStrategy
 from loguru import logger
-from pydantic import Field, PrivateAttr
+from pydantic import PrivateAttr
 from torch import nn
 from transformers import Glm5NextForConditionalGeneration, PreTrainedModel
 from transformers.models.glm5_next.modeling_glm5_next import (
@@ -57,8 +57,6 @@ from llmcompressor.modifiers import Modifier
 from llmcompressor.modifiers.transform.flex_smooth import FlexSmoothModifier
 from llmcompressor.modifiers.transform.flex_smooth.mappings import SmoothMapping
 from llmcompressor.modifiers.transform.flex_smooth.search import (
-    _row_int8,
-    _search_candidates,
     search_alpha_beta,
     smooth_scale,
 )
@@ -673,50 +671,6 @@ def _multiply_parameter(model, path, factor):
         update_offload_parameter(ref.owner, ref.key, updated)
 
 
-@torch.no_grad()
-def streamed_flex_search(cached, weight, chunk_tokens):
-    """All-token native grid/proxy with bounded token-by-output temporaries.
-
-    Global moments follow native distributed-search dtype handling. Reduction
-    order can differ from the full-tensor reference; this is not bit-exact.
-    """
-    count = sum(values.shape[0] for values in cached)
-    if count < 1 or chunk_tokens < 1:
-        raise ValueError("FlexSmooth needs tokens and a positive chunk size")
-
-    def chunks():
-        for values in cached:
-            for block in values.split(chunk_tokens):
-                yield block.to(device=weight.device, dtype=weight.dtype)
-
-    amax = weight.new_zeros(weight.shape[1])
-    for block in chunks():
-        amax = torch.maximum(amax, block.abs().amax(0))
-    if not torch.isfinite(amax).all() or not torch.isfinite(weight).all():
-        raise ValueError("Nonfinite FlexSmooth search input")
-    if count <= chunk_tokens:
-        return search_alpha_beta(torch.cat(tuple(chunks())), weight), amax
-    wmax = weight.abs().amax(0)
-    accumulation = torch.float64 if weight.dtype == torch.float64 else torch.float32
-    numel = count * weight.shape[0]
-
-    def evaluate(alpha, beta):
-        scale = amax.pow(alpha) * wmax.pow(-beta)
-        quantized_weight = _row_int8(weight * scale)
-        moments = torch.zeros(2, device=weight.device, dtype=accumulation)
-        for block in chunks():
-            golden = block @ weight.T
-            reconstructed = _row_int8(block / scale) @ quantized_weight.T
-            moments[0] += (
-                (reconstructed - golden).abs().square().to(accumulation) / numel
-            ).sum()
-            moments[1] += (golden.square().to(accumulation) / numel).sum()
-        means = moments.to(weight.dtype)
-        return (means[0].sqrt() / means[1].sqrt()).item()
-
-    return _search_candidates(evaluate), amax
-
-
 class Glm53QuaRotModifier(Modifier):
     """Native structured rotations with an example-local GLM53 backbone plan."""
 
@@ -724,7 +678,6 @@ class Glm53QuaRotModifier(Modifier):
     _matrices: dict = PrivateAttr(default_factory=dict)
     _model: object = PrivateAttr(default=None)
     _applied: bool = PrivateAttr(default=False)
-    strict_recipe: bool = False
 
     @property
     def matrices(self):
@@ -812,11 +765,10 @@ class Glm53QuaRotModifier(Modifier):
                         precision=torch.float32,
                     )
                     matrix = self._matrices[op.space]
-                    if self.strict_recipe:
-                        matrix = matrix.to_dense()
-                        if op.target.endswith(".eh_proj") and op.axis == 1:
-                            matrix = torch.block_diag(matrix, matrix)
-                            options["stride"] = matrix.shape[0]
+                    matrix = matrix.to_dense()
+                    if op.target.endswith(".eh_proj") and op.axis == 1:
+                        matrix = torch.block_diag(matrix, matrix)
+                        options["stride"] = matrix.shape[0]
                     updated = rotate_axis(
                         getattr(ref.owner, ref.key), matrix, **options
                     )
@@ -848,8 +800,6 @@ class Glm53FlexSmoothModifier(FlexSmoothModifier):
     """Reuse native collection/search with GLM53 norm-linear consumers."""
 
     subgraphs: tuple = ("norm-linear",)
-    loss_chunk_tokens: int = Field(default=4096, strict=True, gt=0)
-    strict_recipe: bool = False
 
     def _preflight(self, model):
         if self.subgraphs != ("norm-linear",) or self.max_tokens is not None:
@@ -872,22 +822,17 @@ class Glm53FlexSmoothModifier(FlexSmoothModifier):
                 weights.append(getattr(ref.owner, ref.key).detach().clone())
         weight = torch.cat(weights)
         del weights
-        if self.strict_recipe:
-            # Match the reference's full cat/GEMM/mean, including BF16 rounding.
-            # Do not silently fall back to chunked moments on OOM.
-            activation = torch.cat(
-                [
-                    value.to(device=weight.device, dtype=weight.dtype)
-                    for value in self._cache[item.source]
-                ]
-            )
-            result = search_alpha_beta(activation, weight)
-            activation_max = activation.abs().amax(0)
-            del activation
-        else:
-            result, activation_max = streamed_flex_search(
-                self._cache[item.source], weight, self.loss_chunk_tokens
-            )
+        # Match the reference's full cat/GEMM/mean, including BF16 rounding.
+        # Do not silently fall back to chunked moments on OOM.
+        activation = torch.cat(
+            [
+                value.to(device=weight.device, dtype=weight.dtype)
+                for value in self._cache[item.source]
+            ]
+        )
+        result = search_alpha_beta(activation, weight)
+        activation_max = activation.abs().amax(0)
+        del activation
         scale = smooth_scale(
             activation_max, weight.abs().amax(0), result.alpha, result.beta
         )
@@ -903,8 +848,8 @@ class Glm53FlexSmoothModifier(FlexSmoothModifier):
             fallback=None,
             tokens_seen=self._seen[item.source],
             tokens_used=self._used[item.source],
-            loss_chunk_tokens=None if self.strict_recipe else self.loss_chunk_tokens,
-            search_execution="full-tensor" if self.strict_recipe else "streamed",
+            loss_chunk_tokens=None,
+            search_execution="full-tensor",
             alpha_losses=list(result.alpha_losses),
             beta_losses=list(result.beta_losses),
         )
@@ -1101,7 +1046,6 @@ _PROJECTION = re.compile(
     r"(?:(experts\.\d+|shared_experts)\.)?(gate|up|down)_proj$"
 )
 _FLOAT = {"BF16", "F16", "F32", "F64"}
-AUDIT_CONTRACT_VERSION = 2
 
 
 def _family(stem):
@@ -1390,16 +1334,14 @@ def raw_dataloader(records, tokenizer, max_seq_length):
     return DataLoader(RawDataset(), batch_size=None, num_workers=0)
 
 
-def preprocess(
-    model, processor, loader, *, loss_chunk_tokens=4096, reference_graph=False
-):
+def preprocess(model, processor, loader, *, reference_graph=False):
     """Separate lifecycles guarantee collection uses the rotated model."""
     from contextlib import nullcontext
 
     from llmcompressor import oneshot
 
     build_glm53_plans(model)  # complete geometry check before the first mutation
-    rotation = Glm53QuaRotModifier(strict_recipe=True)
+    rotation = Glm53QuaRotModifier()
     started = perf_counter()
     oneshot(
         model=model,
@@ -1412,9 +1354,7 @@ def preprocess(
     matrices = {
         name: matrix.to_dense().cpu() for name, matrix in rotation.matrices.items()
     }
-    smoothing = Glm53FlexSmoothModifier(
-        loss_chunk_tokens=loss_chunk_tokens, strict_recipe=True
-    )
+    smoothing = Glm53FlexSmoothModifier()
     started = perf_counter()
     with calibration_graph(model) if reference_graph else nullcontext():
         oneshot(
@@ -1466,7 +1406,7 @@ def quantized_modules(model, groups):
     return modules
 
 
-def load_records(path, num_samples, seed, allow_text_only=False):
+def load_records(path, num_samples, seed):
     records = []
     for line_number, line in enumerate(
         path.read_text(encoding="utf-8").splitlines(), 1
@@ -1512,9 +1452,9 @@ def load_records(path, num_samples, seed, allow_text_only=False):
             "Use an all-image or all-text calibration file: mixed forward branches "
             "are not safe with a single sequential trace"
         )
-    if modalities == {False} and not allow_text_only:
+    if modalities == {False}:
         raise ValueError(
-            "MMMU calibration needs images; use --allow-text-only for probes"
+            "Messages calibration needs images; use --calibration-format raw for text"
         )
     return records
 
@@ -1555,12 +1495,6 @@ def make_dataloader(records, processor, max_seq_length):
     # Each processor result already includes the text batch dimension and packed
     # image/grid structure. Do not stack or squeeze these tensors again.
     return DataLoader(CalibrationDataset(), batch_size=None, num_workers=0)
-
-
-def make_ssz_groups(num_layers, step):
-    groups = make_config_groups(num_layers)
-    groups["routed"]["weights"].update(observer="ssz", observer_kwargs={"step": step})
-    return groups
 
 
 def expected_mlp_projections(config, *, include_mtp=False):
@@ -1604,17 +1538,6 @@ def expected_mlp_projections(config, *, include_mtp=False):
             for projection in ("gate", "up", "down"):
                 expected[f"{stem}.{projection}_proj"] = family
     return expected
-
-
-def build_modifiers(groups, step):
-    from llmcompressor.modifiers.quantization import QuantizationModifier, SSZModifier
-
-    return {
-        family: SSZModifier(config_groups={family: groups[family]}, step=step)
-        if family == "routed"
-        else QuantizationModifier(config_groups={family: groups[family]})
-        for family in ("dense", "routed", "shared")
-    }
 
 
 def prepare_generation_config(config):
@@ -1663,7 +1586,7 @@ def validate_export(output, scope, *, repair=False, include_mtp=False):
     return audit
 
 
-def quantize_mlp(model, processor, step=50, *, strict_recipe=False, include_mtp=False):
+def quantize_mlp(model, processor, step=50, *, include_mtp=False):
     """Apply the YAML's three weight quantizers through native data-free oneshot."""
     from compressed_tensors.offload import OffloadCache
 
@@ -1677,9 +1600,7 @@ def quantize_mlp(model, processor, step=50, *, strict_recipe=False, include_mtp=
     count = config.num_hidden_layers
     if include_mtp:
         count += mtp_count(config)
-    groups = make_ssz_groups(count, step)
-    if strict_recipe:
-        groups = strict_groups(count, step)
+    groups = strict_groups(count, step)
     expected = expected_mlp_projections(model.config.to_dict(), include_mtp=include_mtp)
     modules = quantized_modules(model, groups)
     missing, extra = (
@@ -1705,15 +1626,12 @@ def quantize_mlp(model, processor, step=50, *, strict_recipe=False, include_mtp=
         )
         counts[family] += 1
     timings = {}
-    if strict_recipe:
-        from llmcompressor.modifiers.quantization import QuantizationModifier
+    from llmcompressor.modifiers.quantization import QuantizationModifier
 
-        modifiers = {
-            family: QuantizationModifier(config_groups={family: groups[family]})
-            for family in groups
-        }
-    else:
-        modifiers = build_modifiers(groups, step)
+    modifiers = {
+        family: QuantizationModifier(config_groups={family: groups[family]})
+        for family in groups
+    }
     model.eval()
     for family in ("dense", "routed", "shared"):
         if not counts[family]:
@@ -1754,11 +1672,6 @@ def main():
     parser.add_argument("--num-calibration-samples", type=int)
     parser.add_argument("--max-seq-length", type=int, default=4096)
     parser.add_argument("--step", type=int, default=50)
-    parser.add_argument(
-        "--flex-loss-chunk-tokens",
-        type=int,
-        help="Deprecated: the strict recipe uses full-tensor search",
-    )
     parser.add_argument("--device", choices=("cpu", "npu:0"), default="npu:0")
     parser.add_argument("--linearize-after-load", action="store_true")
     parser.add_argument("--disable-mtp", action="store_true")
@@ -1769,10 +1682,6 @@ def main():
         help="Validate processor inputs and lengths, without loading model weights",
     )
     args = parser.parse_args()
-    if args.flex_loss_chunk_tokens is not None:
-        parser.error(
-            "Strict recipe requires full-tensor search; omit --flex-loss-chunk-tokens"
-        )
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         parser.error("This example is single-process")
     if (
@@ -1953,9 +1862,7 @@ def main():
     matrices, diagnostics, timings = preprocess(
         model, processor, loader, reference_graph=True
     )
-    result = quantize_mlp(
-        model, processor, args.step, strict_recipe=True, include_mtp=True
-    )
+    result = quantize_mlp(model, processor, args.step, include_mtp=True)
     started = perf_counter()
     model.save_pretrained(output, save_compressed=True, max_shard_size="4GB")
     exported_config = json.loads((output / "config.json").read_text(encoding="utf-8"))
@@ -2015,7 +1922,7 @@ def main():
         flex_smooth=dict(
             subgraphs=["norm-linear"],
             max_tokens=None,
-            loss_chunk_tokens=args.flex_loss_chunk_tokens,
+            loss_chunk_tokens=None,
             propagate_error=False,
             results={
                 name: {k: v for k, v in detail.items() if k != "scale"}
