@@ -17,5 +17,3 @@ from .min_max import *
 from .mse import *
 from .ceil_x import *
 from .imatrix import *
-
-from .strict import StrictMinMaxObserver, StrictSSZObserver

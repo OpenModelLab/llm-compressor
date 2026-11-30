@@ -157,9 +157,16 @@ def get_calibration_dataloader(
 
 def format_calibration_data(
     args: DatasetArguments,
-    tokenized_dataset: Dataset,
+    tokenized_dataset: Dataset | list,
     processor: Processor,
+    *,
+    sampler: Sampler | None = None,
 ) -> DataLoader:
+    """Build a loader; an explicit sampler owns sample order and selection.
+
+    A list of raw samples may be used with a custom collator for lazy processing.
+    Without a sampler, retain the configured shuffle/length/distributed policy.
+    """
     # Pin memory only when using workers (saves RAM for low-memory users when
     # num_workers=0; when num_workers>0, pin_memory speeds CPU->GPU transfer)
     num_workers = args.dataloader_num_workers
@@ -169,10 +176,12 @@ def format_calibration_data(
     kwargs: dict[str, Any] = {}
     if num_workers > 0:
         kwargs["persistent_workers"] = True
+    if sampler is None:
+        sampler = _make_sampler(args, tokenized_dataset)
     return DataLoader(
         tokenized_dataset,
         batch_size=args.batch_size,
-        sampler=_make_sampler(args, tokenized_dataset),
+        sampler=sampler,
         collate_fn=_make_collate_fn(args, processor),
         pin_memory=pin_memory,
         num_workers=num_workers,

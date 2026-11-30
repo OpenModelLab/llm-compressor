@@ -432,7 +432,7 @@ def test_weight_qparams_codes_survive_native_ct_export(
 ):
     from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
 
-    from llmcompressor.observers.strict import weight_qparams
+    from llmcompressor.modifiers.quantization.ssz.observer import weight_qparams
 
     _, example = example_modules
     model, helper = tiny_glm(tmp_path)
