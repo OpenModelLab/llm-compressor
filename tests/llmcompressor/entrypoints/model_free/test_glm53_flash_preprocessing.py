@@ -1,4 +1,4 @@
-"""Numerical and real-lifecycle checks for the example-local GLM53 adapters."""
+"""Numerical and real-lifecycle checks for the framework GLM53 adapters."""
 
 import importlib.util
 import json
@@ -8,13 +8,37 @@ import pytest
 import torch
 from safetensors.torch import load_file
 
+from tests.llmcompressor.entrypoints.model_free.test_glm53_flash_helpers import (
+    run_example,
+)
+
+
+@pytest.mark.usefixtures("setup_modifier_factory")
+@pytest.mark.parametrize(
+    "name,package",
+    [
+        ("Glm53QuaRotModifier", "quarot"),
+        ("Glm53FlexSmoothModifier", "flex_smooth"),
+    ],
+)
+def test_glm_modifiers_are_discoverable_in_algorithm_packages(name, package):
+    from llmcompressor.recipe import Recipe
+
+    recipe = Recipe.from_dict({"quant_stage": {"transform_modifiers": {name: {}}}})
+    restored = Recipe.from_dict(recipe.to_dict()).modifiers[0]
+    assert type(restored).__name__ == name
+    assert type(restored).__module__ == (
+        f"llmcompressor.modifiers.transform.{package}.glm5_next"
+    )
+
 
 @pytest.fixture
 def example_modules(monkeypatch):
     folder = Path(__file__).resolve().parents[4] / "examples/quantization_w4a8_int8"
     monkeypatch.syspath_prepend(str(folder))
     import glm53_flash_w4a8c8_quarot_flex_ssz_example as example
-    import glm53_flash_w4a8c8_quarot_flex_ssz_example as preprocessing
+
+    from llmcompressor.modifiers.transform.quarot import glm5_next as preprocessing
 
     return preprocessing, example
 
@@ -35,7 +59,7 @@ def tiny_glm(tmp_path, *, with_mtp=False):
     config.text_config.index_kpool_compress = True
     config.text_config.num_nextn_predict_layers = int(with_mtp)
     if with_mtp:
-        from glm53_flash_w4a8c8_quarot_flex_ssz_example import Glm53RecipeModel
+        from llmcompressor.modeling.glm5_next.model import Glm53RecipeModel
 
         model = Glm53RecipeModel(config)
     else:
@@ -102,22 +126,28 @@ def test_real_quarot_flex_ssz_lifecycles_and_ct_export(
     tmp_path, example_modules, monkeypatch
 ):
     preprocessing, example = example_modules
-    from glm53_flash_w4a8c8_quarot_flex_ssz_example import finalize_export, quantize_mlp
 
     model, helper = tiny_glm(tmp_path)
     batch = next(iter(helper.tiny_batches()))
     with torch.no_grad():
         reference = model(**batch).logits.clone()
     searches = []
-    native_search = example.search_alpha_beta
+    from llmcompressor.modifiers.transform.flex_smooth import glm5_next as smoothing
+
+    native_search = smoothing.search_alpha_beta
 
     def record_search(activation, weight):
         result = native_search(activation, weight)
         searches.append((activation.shape[0], result))
         return result
 
-    monkeypatch.setattr(example, "search_alpha_beta", record_search)
-    example.preprocess(model, helper.tiny_tokenizer(), helper.tiny_batches())
+    monkeypatch.setattr(smoothing, "search_alpha_beta", record_search)
+    run_example(
+        model,
+        helper.tiny_tokenizer(),
+        helper.tiny_batches(),
+        phases=("quarot", "flex_smooth"),
+    )
     assert len(searches) == 3  # KDA input, DSA input, DSA q_a norm
     assert all(tokens == 8 for tokens, _ in searches)
     assert all(
@@ -130,10 +160,16 @@ def test_real_quarot_flex_ssz_lifecycles_and_ct_export(
         torch.testing.assert_close(
             model(**batch).logits, reference, rtol=8e-4, atol=8e-5
         )
-    scope = quantize_mlp(model, helper.tiny_tokenizer(), step=3)
     output = tmp_path / "ct"
-    model.save_pretrained(output, save_compressed=True)
-    audit = finalize_export(output, scope)
+    run_example(
+        model,
+        helper.tiny_tokenizer(),
+        phases=("dense", "routed", "shared"),
+        output=output,
+    )
+    from llmcompressor.transformers.compression.glm53 import audit_config
+
+    audit = audit_config(output)
     assert audit["projections"] == dict(dense=3, routed=6, shared=3)
     tensors = {}
     for shard in output.glob("model*.safetensors"):
@@ -146,6 +182,35 @@ def test_real_quarot_flex_ssz_lifecycles_and_ct_export(
     )
 
 
+def test_framework_recipe_runs_image_mtp_and_saves_serving_metadata(tmp_path):
+    from transformers import GenerationConfig
+
+    from llmcompressor.transformers.compression.glm53 import audit_config
+
+    model, helper = tiny_glm(tmp_path, with_mtp=True)
+    model.generation_config.do_sample = False
+    model.generation_config.top_p = 0.95
+    model.generation_config.temperature = 1.0
+    output = tmp_path / "recipe-ct"
+    run_example(model, helper.tiny_tokenizer(), helper.tiny_batches(), output=output)
+    config = json.loads((output / "config.json").read_text())
+    assert config["architectures"] == ["Glm5NextForConditionalGeneration"]
+    assert config["quarot_config"]["status"] == "applied"
+    assert config["flex_smooth_config"]["status"] == "applied"
+    quantization = config["quantization_config"]
+    assert set(quantization["config_groups"]) == {"dense", "routed", "shared"}
+    assert quantization["is_rot_used"] is True
+    assert audit_config(output)["projections"] == dict(dense=3, routed=12, shared=6)
+    tensors = {}
+    for shard in output.glob("model*.safetensors"):
+        tensors.update(load_file(shard))
+    assert tensors["rot.weight"].shape == (32, 32)
+    assert not any(name.startswith("mtp.") for name in tensors)
+    generation = GenerationConfig.from_pretrained(output)
+    generation.validate(strict=True)
+    assert generation.do_sample and generation.top_p == 0.95
+
+
 def test_bf16_smoothing_keeps_observed_outputs_for_downstream_statistics(
     tmp_path, example_modules, monkeypatch
 ):
@@ -156,7 +221,7 @@ def test_bf16_smoothing_keeps_observed_outputs_for_downstream_statistics(
     control.bfloat16().load_state_dict(model.state_dict())
     expected = {}
     captured = {}
-    original = preprocessing.Glm53FlexSmoothModifier
+    original = example.Glm53FlexSmoothModifier
 
     class ObserveOnly(original):
         def _smooth(self, model, item):
@@ -164,16 +229,26 @@ def test_bf16_smoothing_keeps_observed_outputs_for_downstream_statistics(
             self._processed.add(item.source)
             self._cache.pop(item.source)
 
-    monkeypatch.setattr(preprocessing, "Glm53FlexSmoothModifier", ObserveOnly)
-    example.preprocess(control, helper.tiny_tokenizer(), helper.tiny_batches())
+    monkeypatch.setattr(example, "Glm53FlexSmoothModifier", ObserveOnly)
+    run_example(
+        control,
+        helper.tiny_tokenizer(),
+        helper.tiny_batches(),
+        phases=("quarot", "flex_smooth"),
+    )
 
     class InspectSmooth(original):
         def _smooth(self, model, item):
             captured[item.source] = torch.cat(self._cache[item.source]).clone()
             super()._smooth(model, item)
 
-    monkeypatch.setattr(preprocessing, "Glm53FlexSmoothModifier", InspectSmooth)
-    example.preprocess(model, helper.tiny_tokenizer(), helper.tiny_batches())
+    monkeypatch.setattr(example, "Glm53FlexSmoothModifier", InspectSmooth)
+    run_example(
+        model,
+        helper.tiny_tokenizer(),
+        helper.tiny_batches(),
+        phases=("quarot", "flex_smooth"),
+    )
     actual = captured["model.language_model.layers.1.input_layernorm"]
     torch.testing.assert_close(
         actual,
@@ -188,8 +263,10 @@ def test_missing_mtp_weights_are_rejected_before_transform(tmp_path, example_mod
     model, _ = tiny_glm(tmp_path)
     model.config.text_config.num_nextn_predict_layers = 1
     original = model.model.language_model.embed_tokens.weight.clone()
+    from llmcompressor.modeling.glm5_next.transforms import build_glm53_plans
+
     with pytest.raises(ValueError, match="Unexpected decoder count"):
-        preprocessing.build_glm53_plans(model)
+        build_glm53_plans(model)
     torch.testing.assert_close(
         model.model.language_model.embed_tokens.weight, original, rtol=0, atol=0
     )
@@ -198,7 +275,8 @@ def test_missing_mtp_weights_are_rejected_before_transform(tmp_path, example_mod
 def test_raw_calibration_preserves_order_and_rejects_messages(
     tmp_path, example_modules
 ):
-    _, example = example_modules
+    from llmcompressor.datasets import calibration as example
+
     path = tmp_path / "mix.jsonl"
     path.write_text('"second"\n"first"\n')
     assert example.read_raw_calibration(path) == ["second", "first"]
@@ -217,12 +295,12 @@ def test_example_exports_quantized_model(
     if importlib.util.find_spec("torchvision") is None:
         pytest.skip("Native Transformers patch loader requires torchvision")
 
+    import glm53_flash_w4a8c8_quarot_flex_ssz_example as example
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
     from transformers import AutoProcessor, GenerationConfig, PreTrainedTokenizerFast
 
-    _, example = example_modules
     model, helper = tiny_glm(tmp_path, with_mtp=with_mtp)
     source, output = tmp_path / "cli-source", tmp_path / "cli-output"
     model.save_pretrained(source)
@@ -323,7 +401,7 @@ def test_example_exports_quantized_model(
         assert payload["rot.weight"].shape == (32, 32)
         config = json.loads((output / "config.json").read_text())
         assert config["quantization_config"]["is_rot_used"] is True
-        from glm53_flash_w4a8c8_quarot_flex_ssz_example import _matches
+        from llmcompressor.transformers.compression.glm53 import _matches
 
         assert _matches(
             "model.layers.2.mlp.experts.0.up_proj",
@@ -332,7 +410,9 @@ def test_example_exports_quantized_model(
         assert json.loads((output / "config.json").read_text())["architectures"] == [
             "Glm5NextForConditionalGeneration"
         ]
-    assert example.audit_config(output)["projections"] == dict(
+    from llmcompressor.transformers.compression.glm53 import audit_config
+
+    assert audit_config(output)["projections"] == dict(
         dense=3, routed=12 if with_mtp else 6, shared=6 if with_mtp else 3
     )
     assert GenerationConfig.from_pretrained(output).do_sample is True
@@ -347,16 +427,18 @@ def test_weight_qparams_codes_survive_native_ct_export(
     tmp_path, example_modules, dtype
 ):
     from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
-    from glm53_flash_w4a8c8_quarot_flex_ssz_example import (
-        finalize_export,
-        quantize_mlp,
-        weight_qparams,
-    )
+
+    from llmcompressor.observers.strict import weight_qparams
 
     _, example = example_modules
     model, helper = tiny_glm(tmp_path)
     model.to(dtype)
-    example.preprocess(model, helper.tiny_tokenizer(), helper.tiny_batches())
+    run_example(
+        model,
+        helper.tiny_tokenizer(),
+        helper.tiny_batches(),
+        phases=("quarot", "flex_smooth"),
+    )
     expected = {}
     for name, module in model.named_modules():
         if (
@@ -366,10 +448,13 @@ def test_weight_qparams_codes_survive_native_ct_export(
         ):
             bits, method = (4, "ssz") if ".experts." in name else (8, "minmax")
             expected[name] = weight_qparams(module.weight, bits, method, step=3)
-    scope = quantize_mlp(model, helper.tiny_tokenizer(), step=3)
     output = tmp_path / "reference-ct"
-    model.save_pretrained(output, save_compressed=True)
-    finalize_export(output, scope)
+    run_example(
+        model,
+        helper.tiny_tokenizer(),
+        phases=("dense", "routed", "shared"),
+        output=output,
+    )
     payload = {}
     for shard in output.glob("model*.safetensors"):
         payload.update(load_file(shard))

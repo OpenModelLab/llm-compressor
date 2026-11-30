@@ -8,22 +8,8 @@ import pytest
 import torch
 
 
-@pytest.fixture(autouse=True)
-def example_path(monkeypatch):
-    folder = Path(__file__).resolve().parents[4] / "examples/quantization_w4a8_int8"
-    monkeypatch.syspath_prepend(str(folder))
-
-
-def example_module():
-    import glm53_flash_w4a8c8_quarot_flex_ssz_example as example
-
-    return example
-
-
-def test_config_keeps_mlp_scope_and_excludes_unloaded_mtp():
-    from glm53_flash_w4a8c8_quarot_flex_ssz_example import strict_groups
-
-    groups = strict_groups(2, 50)
+def test_config_keeps_mlp_scope_and_excludes_unloaded_mtp(tmp_path):
+    groups = configured_groups(tmp_path)
     for group in groups.values():
         assert group["weights"]["strategy"] == "channel"
         assert group["weights"]["actorder"] is None
@@ -45,7 +31,8 @@ def test_config_keeps_mlp_scope_and_excludes_unloaded_mtp():
 
 
 def test_calibration_loader_keeps_processor_tensor_layout(tmp_path):
-    example = example_module()
+    from llmcompressor.datasets import calibration
+
     (tmp_path / "image.png").write_bytes(b"test-image-placeholder")
     path = tmp_path / "calibration.jsonl"
     messages = [
@@ -58,7 +45,7 @@ def test_calibration_loader_keeps_processor_tensor_layout(tmp_path):
         }
     ]
     path.write_text(json.dumps({"messages": messages}), encoding="utf-8")
-    records = example.load_records(path, 1, 42)
+    records = calibration.load_records(path, 1, 42)
     assert Path(records[0][0][0]["content"][0]["image"]).is_absolute()
     tensors = dict(
         input_ids=torch.ones(1, 8, dtype=torch.long),
@@ -73,11 +60,11 @@ def test_calibration_loader_keeps_processor_tensor_layout(tmp_path):
             assert kwargs["return_tensors"] == "pt"
             return tensors
 
-    batch = next(iter(example.make_dataloader(records, Processor(), 8)))
+    batch = next(iter(calibration.make_dataloader(records, Processor(), 8)))
     for key, value in tensors.items():
         assert batch[key] is value
     with pytest.raises(ValueError, match="exceeds"):
-        next(iter(example.make_dataloader(records, Processor(), 7)))
+        next(iter(calibration.make_dataloader(records, Processor(), 7)))
 
 
 @pytest.mark.parametrize("top_p,temperature", [(0.95, 1.0), (1.0, 1.0)])
@@ -87,7 +74,9 @@ def test_generation_config_guard_preserves_sampling_values_and_strict_reload(
     from transformers import GenerationConfig
 
     generation = GenerationConfig(do_sample=False, top_p=top_p, temperature=temperature)
-    example_module().prepare_generation_config(generation)
+    from llmcompressor.modeling.glm5_next.model import prepare_generation_config
+
+    prepare_generation_config(generation)
     generation.save_pretrained(tmp_path / "generation")
     restored = GenerationConfig.from_pretrained(tmp_path / "generation")
     restored.validate(strict=True)
@@ -99,7 +88,7 @@ def test_missing_expert_projection_fails_before_quantization(tmp_path):
     model = tiny_model(tmp_path)
     del model.model.language_model.layers[1].mlp.experts[1].up_proj
     with pytest.raises(ValueError, match="Incomplete MLP scope"):
-        example_module().quantize_mlp(model, tiny_tokenizer(), step=3)
+        run_example(model, tiny_tokenizer(), phases=("dense", "routed", "shared"))
     assert all(
         getattr(module, "quantization_scheme", None) is None
         for module in model.modules()
@@ -191,3 +180,82 @@ def tiny_batches():
         mm_token_type_ids=torch.tensor([[0, 1, 1, 1, 1, 0, 0, 0]]),
     )
     return torch.utils.data.DataLoader([batch], batch_size=None)
+
+
+def run_example(model, processor, loader=None, *, phases=None, step=3, output=None):
+    """Run the actual example; stub loading only, optionally stop between stages."""
+    import importlib
+    from contextlib import nullcontext
+
+    from llmcompressor.modeling.glm5_next.model import prepare_generation_config
+
+    class StopAfterStages(Exception):
+        pass
+
+    scope = None
+    with pytest.MonkeyPatch.context() as patch:
+        folder = Path(__file__).resolve().parents[4] / "examples/quantization_w4a8_int8"
+        patch.syspath_prepend(str(folder))
+        example = importlib.import_module("glm53_flash_w4a8c8_quarot_flex_ssz_example")
+        source = Path(model.config._name_or_path)
+        destination = output or source.parent / "example-output"
+        patch.setattr(example, "MODEL_ID", str(source))
+        patch.setattr(example, "SAVE_DIR", str(destination))
+        patch.setattr(example, "OFFLOAD_DIR", None)
+        patch.setattr(example, "DEVICE", "cpu")
+        patch.setattr(example, "STEP", step)
+        patch.setattr(example, "load_context", lambda *a, **kw: nullcontext())
+        patch.setattr(
+            example.Glm53RecipeModel, "from_pretrained", lambda *a, **kw: model
+        )
+        patch.setattr(
+            model,
+            "prepare_calibration_weights",
+            lambda: prepare_generation_config(model.generation_config),
+            raising=False,
+        )
+        patch.setattr(
+            example.AutoProcessor, "from_pretrained", lambda *a, **kw: processor
+        )
+        patch.setattr(example, "calibration_dataloader", lambda *a, **kw: loader)
+        native_validate, native_oneshot = example.validate_source, example.oneshot
+
+        def capture_scope(model, groups):
+            nonlocal scope
+            scope = native_validate(model, groups)
+            return scope
+
+        def execute(**kwargs):
+            modifier = kwargs["recipe"]
+            if isinstance(modifier, example.Glm53QuaRotModifier):
+                stage = "quarot"
+            elif isinstance(modifier, example.Glm53FlexSmoothModifier):
+                stage = "flex_smooth"
+            else:
+                stage = next(iter(modifier.config_groups))
+            if phases is None or stage in phases:
+                result = native_oneshot(**kwargs)
+            else:
+                result = model
+            if output is None and (
+                not phases
+                or stage == "dense"
+                and "dense" not in phases
+                or stage == "shared"
+            ):
+                raise StopAfterStages
+            return result
+
+        patch.setattr(example, "validate_source", capture_scope)
+        patch.setattr(example, "oneshot", execute)
+        try:
+            example.main()
+        except StopAfterStages:
+            pass
+    return scope
+
+
+def configured_groups(tmp_path):
+    """Read the real example configuration without running a transform."""
+    model = tiny_model(tmp_path / "config-source")
+    return run_example(model, tiny_tokenizer(), phases=(), step=50)["config_groups"]
