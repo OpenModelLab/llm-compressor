@@ -9,7 +9,7 @@ from safetensors.torch import save_file
 
 
 def repair_module():
-    from llmcompressor.transformers.compression import glm53 as export
+    from llmcompressor.modeling.glm5_next import export
 
     return export
 

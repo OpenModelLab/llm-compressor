@@ -12,16 +12,16 @@ from transformers import AutoProcessor, set_seed
 from llmcompressor import oneshot
 from llmcompressor.datasets.calibration import calibration_dataloader
 from llmcompressor.modeling.glm5_next.calibration import calibration_graph
+from llmcompressor.modeling.glm5_next.export import (
+    finalize_export,
+    validate_source,
+)
 from llmcompressor.modeling.glm5_next.model import Glm53RecipeModel
 from llmcompressor.modifiers.quantization import QuantizationModifier
 from llmcompressor.modifiers.transform.flex_smooth.glm5_next import (
     Glm53FlexSmoothModifier,
 )
 from llmcompressor.modifiers.transform.quarot.glm5_next import Glm53QuaRotModifier
-from llmcompressor.transformers.compression.glm53 import (
-    finalize_export,
-    validate_source,
-)
 from llmcompressor.utils import load_context
 
 MODEL_ID = "/mnt/share/models/GLM-5.3-Flash-BF16"
@@ -73,56 +73,54 @@ def main():
         r"re:^(?:model\.language_model|language_model\.model|model)"
         rf"\.layers\.{layers}\.mlp"
     )
+    w8 = dict(
+        num_bits=8,
+        type="int",
+        strategy="channel",
+        symmetric=True,
+        dynamic=False,
+        actorder=None,
+        observer="glm53_strict_minmax",
+    )
+    a8 = dict(num_bits=8, type="int", strategy="token", symmetric=True, dynamic=True)
     config_groups = {
-        name: dict(
-            targets=[prefix + suffix],
+        "dense": dict(
+            targets=[prefix + r"\.(gate|up|down)_proj$"],
+            weights=dict(w8),
+            input_activations=dict(a8),
+            format="int-quantized",
+        ),
+        "routed": dict(
+            targets=[prefix + r"\.experts\.\d+\.(gate|up|down)_proj$"],
             weights=dict(
-                num_bits=bits,
-                type="int",
-                strategy="channel",
-                symmetric=True,
-                dynamic=False,
-                actorder=None,
-                observer="glm53_strict_ssz" if bits == 4 else "glm53_strict_minmax",
-                **({"observer_kwargs": {"step": STEP}} if bits == 4 else {}),
+                w8,
+                num_bits=4,
+                observer="glm53_strict_ssz",
+                observer_kwargs={"step": STEP},
             ),
-            input_activations=dict(
-                num_bits=8,
-                type="int",
-                strategy="token",
-                symmetric=True,
-                dynamic=True,
-            ),
-            format="pack-quantized" if bits == 4 else "int-quantized",
-        )
-        for name, bits, suffix in (
-            ("routed", 4, r"\.experts\.\d+\.(gate|up|down)_proj$"),
-            ("dense", 8, r"\.(gate|up|down)_proj$"),
-            ("shared", 8, r"\.shared_experts\.(gate|up|down)_proj$"),
-        )
+            input_activations=dict(a8),
+            format="pack-quantized",
+        ),
+        "shared": dict(
+            targets=[prefix + r"\.shared_experts\.(gate|up|down)_proj$"],
+            weights=dict(w8),
+            input_activations=dict(a8),
+            format="int-quantized",
+        ),
     }
     recipe = {
         "quarot": Glm53QuaRotModifier(),
         "flex_smooth": Glm53FlexSmoothModifier(),
-        **{
-            name: QuantizationModifier(config_groups={name: config_groups[name]})
-            for name in ("dense", "routed", "shared")
-        },
+        "quantization": QuantizationModifier(config_groups=config_groups),
     }
     scope = validate_source(model, config_groups)
 
     # Separate native lifecycles preserve rotation -> collection -> quantization.
-    oneshot(
-        model=model,
-        processor=processor,
-        recipe=recipe["quarot"],
-        pipeline="datafree",
-        tie_word_embeddings=False,
-    )
+    run_args = dict(model=model, processor=processor, tie_word_embeddings=False)
+    oneshot(**run_args, recipe=recipe["quarot"], pipeline="datafree")
     with calibration_graph(model):
         oneshot(
-            model=model,
-            processor=processor,
+            **run_args,
             recipe=recipe["flex_smooth"],
             dataset=calibration,
             pipeline="sequential",
@@ -136,17 +134,8 @@ def main():
             sequential_offload_device="cpu",
             propagate_error=False,
             moe_calibrate_all_experts=False,
-            tie_word_embeddings=False,
         )
-    for family in ("dense", "routed", "shared"):
-        if scope["projection_counts"][family]:
-            oneshot(
-                model=model,
-                processor=processor,
-                recipe=recipe[family],
-                pipeline="datafree",
-                tie_word_embeddings=False,
-            )
+    oneshot(**run_args, recipe=recipe["quantization"], pipeline="datafree")
 
     model.save_pretrained(SAVE_DIR, save_compressed=True, max_shard_size="4GB")
     finalize_export(Path(SAVE_DIR), scope)
