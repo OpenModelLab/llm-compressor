@@ -12,7 +12,7 @@ from safetensors.torch import load_file, save_file
 def modules(monkeypatch):
     folder = Path(__file__).resolve().parents[4] / "examples/quantization_w4a8_int8"
     monkeypatch.syspath_prepend(str(folder))
-    import glm53_flash_calibration as calibration
+    import glm53_flash_w4a8c8_quarot_flex_ssz_example as calibration
 
     path = Path(__file__).with_name("test_glm53_flash_preprocessing.py")
     spec = importlib.util.spec_from_file_location("glm53_calibration_fixture", path)
@@ -151,7 +151,7 @@ def test_mtp_load_uses_independent_backbone_copies_and_rejects_missing_weights(
 
 def test_mtp_rotated_float_roundtrip_and_input_construction(tmp_path, modules):
     calibration, fixtures = modules
-    from glm53_flash_preprocessing import Glm53QuaRotModifier
+    from glm53_flash_w4a8c8_quarot_flex_ssz_example import Glm53QuaRotModifier
 
     from llmcompressor import oneshot
 

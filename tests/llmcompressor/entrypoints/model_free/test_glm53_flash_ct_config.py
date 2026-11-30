@@ -1,7 +1,6 @@
 """GLM CT deployment regressions using real safetensors headers."""
 
 import copy
-import importlib.util
 import json
 import stat
 from pathlib import Path
@@ -11,14 +10,16 @@ import torch
 from safetensors.torch import save_file
 
 
+@pytest.fixture(autouse=True)
+def example_path(monkeypatch):
+    folder = Path(__file__).resolve().parents[4] / "examples/quantization_w4a8_int8"
+    monkeypatch.syspath_prepend(str(folder))
+
+
 def repair_module():
-    path = Path(__file__).resolve().parents[4] / (
-        "examples/quantization_w4a8_int8/glm53_flash_ct_config.py"
-    )
-    spec = importlib.util.spec_from_file_location("glm_ct_config", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    import glm53_flash_w4a8c8_quarot_flex_ssz_example as example
+
+    return example
 
 
 @pytest.fixture
