@@ -54,6 +54,10 @@ messages JSONL，图片路径相对 JSONL 所在目录。由当前入口直接�
 通过 AutoProcessor chat template 生成完整图文 tensor，不丢弃像素或图像 grid。
 
 每个样本在实际校准加载时检查图片输入及展开后的长度，不再提前重复遍历校准集。
+DataLoader 由原生 `format_calibration_data` 创建，不再维护自定义 Dataset 类。
+自定义 collator 仅负责按需 tokenize/处理图片与检查输入；标准 `SequentialSampler`
+保留已选样本顺序，避免原生默认长度排序改变 raw 顺序或 seed=42 图文顺序。
+图文张量不提前缓存，也不增加额外 batch 维度。
 图像展开后超长直接报错，不切断图片 token；不计算输入哈希。
 messages 模式使用 seed=42 的确定性排序；这是
 独立于原 raw 文本的校准实验，算法配方不变。
@@ -62,7 +66,7 @@ messages 模式使用 seed=42 的确定性排序；这是
 
 配方直接在 example 中声明：`config_groups` 逐项列出 dense/routed/shared 三组正则、位宽、激活格式和 observer；共用的 W8/A8 参数采用独立字典副本，避免组间共享可变配置。`recipe` 是含 QuaRot、FlexSmooth、统一量化器的普通字典，没有配方生成函数、专用 recipe 类或 per-family 执行循环。保存使用 `model.save_pretrained(..., save_compressed=True)`，随后调用导出适配器保留三组 CT 元数据和推理端匹配规则。
 
-数据读取位于通用 `datasets/calibration.py`，严格权重量化 observer 位于 `observers/strict.py`。GLM 专用模块仅承担真实的模型行为：MTP 参数注册与加载收尾、临时校准前向、旋转/平滑拓扑及 CT 命名空间检查。正则只能选择层，不能完成 norm 折叠、共享消费者补偿、MTP 输入构造或改变校准前向；当前通用 QuaRot/FlexSmooth 尚不能直接覆盖这些行为，因此保留相应适配，不用名称替换冒充实现等价。
+数据读取位于通用 `datasets/calibration.py`，严格权重量化 observer 位于 `modifiers/quantization/ssz/observer.py`。GLM 专用模块仅承担真实的模型行为：MTP 参数注册与加载收尾、临时校准前向、旋转/平滑拓扑及 CT 命名空间检查。正则只能选择层，不能完成 norm 折叠、共享消费者补偿、MTP 输入构造或改变校准前向；当前通用 QuaRot/FlexSmooth 尚不能直接覆盖这些行为，因此保留相应适配，不用名称替换冒充实现等价。
 
 拓扑与裸参数访问集中在 `modeling/glm5_next/transforms.py`。两个 modifier 的生命周期分别位于 `modifiers/transform/quarot/glm5_next.py` 和 `modifiers/transform/flex_smooth/glm5_next.py`，由原生 modifier 工厂发现；算法目录顶层不再放混合模型模块。此调整仅改变代码位置，保留 modifier 名称、recipe 内容、数值计算与导出契约。
 

@@ -5,6 +5,10 @@ import random
 from pathlib import Path
 
 import torch
+from torch.utils.data import SequentialSampler
+
+from llmcompressor.args import DatasetArguments
+from llmcompressor.datasets.utils import format_calibration_data
 
 
 def read_raw_calibration(path, limit=None):
@@ -83,45 +87,43 @@ def load_records(path, num_samples, seed):
 
 
 def make_dataloader(records, processor, max_seq_length):
-    from torch.utils.data import DataLoader, Dataset
-
     tokenizer = getattr(processor, "tokenizer", processor)
+    samples = list(enumerate(records, 1))
 
-    class CalibrationDataset(Dataset):
-        def __len__(self):
-            return len(records)
-
-        def __getitem__(self, index):
-            record = records[index]
-            image = False
-            line = index + 1
-            if isinstance(record, str):
-                encoded = dict(tokenizer(record, return_tensors="pt", padding=True))
-            else:
-                messages, image, line = record
-                encoded = dict(
-                    processor.apply_chat_template(
-                        messages,
-                        tokenize=True,
-                        return_dict=True,
-                        return_tensors="pt",
-                        add_generation_prompt=False,
-                        truncation=False,
-                    )
+    def collate(batch):
+        line, record = batch[0]
+        image = False
+        if isinstance(record, str):
+            encoded = dict(tokenizer(record, return_tensors="pt", padding=True))
+        else:
+            messages, image, line = record
+            encoded = dict(
+                processor.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                    add_generation_prompt=False,
+                    truncation=False,
                 )
-            if encoded["input_ids"].shape[-1] > max_seq_length:
-                raise ValueError(
-                    f"Record {line} exceeds MAX_SEQ_LENGTH; "
-                    "shorten the sample or adjust image resolution"
-                )
-            if not all(isinstance(value, torch.Tensor) for value in encoded.values()):
-                raise ValueError("Processor must return tensor-only model inputs")
-            if image and not {"pixel_values", "image_grid_thw"} <= encoded.keys():
-                raise ValueError("Image sample lost pixel_values/image_grid_thw")
-            return encoded
+            )
+        if encoded["input_ids"].shape[-1] > max_seq_length:
+            raise ValueError(
+                f"Record {line} exceeds MAX_SEQ_LENGTH; "
+                "shorten the sample or adjust image resolution"
+            )
+        if not all(isinstance(value, torch.Tensor) for value in encoded.values()):
+            raise ValueError("Processor must return tensor-only model inputs")
+        if image and not {"pixel_values", "image_grid_thw"} <= encoded.keys():
+            raise ValueError("Image sample lost pixel_values/image_grid_thw")
+        return encoded
 
-    # Keep the processor's text batch and packed image/grid dimensions intact.
-    return DataLoader(CalibrationDataset(), batch_size=None, num_workers=0)
+    # The collator retains processor batch/image dimensions. Explicit order also
+    # avoids native length sorting and processing images ahead of iteration.
+    args = DatasetArguments(batch_size=1, data_collator=collate)
+    return format_calibration_data(
+        args, samples, processor, sampler=SequentialSampler(samples)
+    )
 
 
 def calibration_dataloader(

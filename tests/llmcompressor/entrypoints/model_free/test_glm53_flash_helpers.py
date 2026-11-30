@@ -67,6 +67,65 @@ def test_calibration_loader_keeps_processor_tensor_layout(tmp_path):
         next(iter(calibration.make_dataloader(records, Processor(), 7)))
 
 
+@pytest.mark.parametrize("format", ["raw", "messages"])
+def test_calibration_inputs_are_lazy_ordered_and_repeatable(tmp_path, format):
+    import random
+
+    from llmcompressor.datasets.calibration import calibration_dataloader
+
+    texts = ["longer", "a", "tail"]
+    path = tmp_path / "calibration.jsonl"
+    if format == "raw":
+        rows = texts
+        expected = texts[:2]
+    else:
+        (tmp_path / "image.png").write_bytes(b"image-placeholder")
+        rows = [
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": "image.png"},
+                            {"type": "text", "text": text},
+                        ],
+                    }
+                ]
+            }
+            for text in texts
+        ]
+        expected = texts.copy()
+        random.Random(42).shuffle(expected)
+        expected = expected[:2]
+    path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    calls = []
+
+    class Processor:
+        def __call__(self, text, **kwargs):
+            calls.append(text)
+            return {"input_ids": torch.tensor([[ord(char) for char in text]])}
+
+        def apply_chat_template(self, messages, **kwargs):
+            assert kwargs["add_generation_prompt"] is False
+            assert kwargs["truncation"] is False
+            content = messages[0]["content"]
+            assert Path(content[0]["image"]).is_absolute()
+            return {
+                **self(content[1]["text"]),
+                "pixel_values": torch.ones(4, 48),
+                "image_grid_thw": torch.tensor([[1, 2, 2]]),
+            }
+
+    loader = calibration_dataloader(path, Processor(), format=format, num_samples=2)
+    assert calls == []
+    for _ in range(2):
+        batches = list(loader)
+        assert [
+            "".join(map(chr, batch["input_ids"][0].tolist())) for batch in batches
+        ] == expected
+    assert calls == expected * 2
+
+
 @pytest.mark.parametrize("top_p,temperature", [(0.95, 1.0), (1.0, 1.0)])
 def test_generation_config_guard_preserves_sampling_values_and_strict_reload(
     tmp_path, top_p, temperature

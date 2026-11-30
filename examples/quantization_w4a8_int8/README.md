@@ -55,7 +55,7 @@ retired. The current implementation is organized as follows:
 | GLM transform topology and parameter references | `modeling/glm5_next/transforms.py` |
 | GLM QuaRot lifecycle | `modifiers/transform/quarot/glm5_next.py` |
 | GLM FlexSmooth lifecycle | `modifiers/transform/flex_smooth/glm5_next.py` |
-| Architecture-independent strict weight observers | `observers/strict.py` |
+| Architecture-independent strict weight observers | `modifiers/quantization/ssz/observer.py` |
 | HF text/image calibration inputs | `datasets/calibration.py` |
 | CT metadata and export checks | `modeling/glm5_next/export.py` |
 
