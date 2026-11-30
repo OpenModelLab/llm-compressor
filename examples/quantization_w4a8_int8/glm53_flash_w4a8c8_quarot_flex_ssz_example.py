@@ -6,18 +6,13 @@ The calibration graph includes single-step MTP and native image embeddings.
 Image messages are an explicit data extension to the raw-token reference.
 """
 
-import copy
 import json
-import os
 import random
 import re
-import stat
-import tempfile
 from collections import Counter
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 from types import MethodType
@@ -76,9 +71,6 @@ NUM_CALIBRATION_SAMPLES = 256  # None uses the entire file.
 MAX_SEQ_LENGTH = 4096
 STEP = 50
 DEVICE = "npu:0"  # "cpu" or an NPU device such as "npu:0".
-LINEARIZE_AFTER_LOAD = False
-PLAN_ONLY = False
-CALIBRATION_CHECK_ONLY = False
 # MTP follows the source model and is included whenever present.
 
 
@@ -171,28 +163,17 @@ def load_recipe_model(
     *,
     offload_folder=None,
     device_map="auto_offload",
-    linearize_after_load=False,
 ):
     """Use native MoE conversion/offloading; fail on incomplete MTP checkpoints."""
-    from compressed_tensors.offload import load_offloaded_model
-
-    from llmcompressor.modeling.moe.linearize import linearize_moe
     from llmcompressor.utils import load_context
 
-    context = (
-        load_offloaded_model(Glm53RecipeModel)
-        if linearize_after_load
-        else load_context(Glm53RecipeModel, load_mtp=False)
-    )
-    with context:
+    with load_context(Glm53RecipeModel, load_mtp=False):
         model = Glm53RecipeModel.from_pretrained(
             source,
             dtype=dtype,
             device_map=device_map,
             offload_folder=offload_folder,
         )
-    if linearize_after_load:
-        model = linearize_moe(model)
     info = model.__dict__.pop("_recipe_loading_info")
     text = model.config.get_text_config()
     aliases = {}
@@ -963,44 +944,37 @@ class StrictSSZObserver(_StrictWeightObserver):
     method = "ssz"
 
 
-def make_config_groups(num_layers):
-    if num_layers < 1:
-        raise ValueError("num_layers must be positive")
+def strict_groups(num_layers, step):
     layers = "(?:" + "|".join(str(i) for i in range(num_layers)) + ")"
-    prefix = rf"re:^model\.language_model\.layers\.{layers}\.mlp"
+    prefix = (
+        r"re:^(?:model\.language_model|language_model\.model|model)"
+        rf"\.layers\.{layers}\.mlp"
+    )
     groups = {}
     for name, bits, suffix in (
         ("routed", 4, r"\.experts\.\d+\.(gate|up|down)_proj$"),
         ("dense", 8, r"\.(gate|up|down)_proj$"),
         ("shared", 8, r"\.shared_experts\.(gate|up|down)_proj$"),
     ):
+        weights = dict(
+            num_bits=bits,
+            type="int",
+            strategy="channel",
+            symmetric=True,
+            dynamic=False,
+            actorder=None,
+            observer="glm53_strict_ssz" if bits == 4 else "glm53_strict_minmax",
+        )
+        if bits == 4:
+            weights["observer_kwargs"] = {"step": step}
         groups[name] = dict(
             targets=[prefix + suffix],
-            weights=dict(
-                num_bits=bits,
-                type="int",
-                strategy="channel",
-                symmetric=True,
-                dynamic=False,
-                observer="memoryless_minmax",
-                actorder=None,
-            ),
+            weights=weights,
             input_activations=dict(
                 num_bits=8, type="int", strategy="token", symmetric=True, dynamic=True
             ),
             format="pack-quantized" if bits == 4 else "int-quantized",
         )
-    return groups
-
-
-def strict_groups(num_layers, step):
-    groups = make_config_groups(num_layers)
-    for name, group in groups.items():
-        group["weights"]["observer"] = (
-            "glm53_strict_ssz" if name == "routed" else "glm53_strict_minmax"
-        )
-        if name == "routed":
-            group["weights"]["observer_kwargs"] = {"step": step}
     return groups
 
 
@@ -1018,13 +992,12 @@ def _family(stem):
     return "shared" if kind == "shared_experts" else "routed"
 
 
-def _aliases(name, include_mtp=False):
+def _aliases(name):
     hf = name.replace("language_model.model.", "model.language_model.", 1)
-    result = (hf, hf.replace("model.language_model.", "language_model.model.", 1))
     return (
-        (*result, hf.replace("model.language_model.", "model.", 1))
-        if include_mtp
-        else result
+        hf,
+        hf.replace("model.language_model.", "language_model.model.", 1),
+        hf.replace("model.language_model.", "model.", 1),
     )
 
 
@@ -1126,81 +1099,22 @@ def _projections(tensors, num_layers):
     return projections, counts
 
 
-def _repair_groups(quantization, projections, num_layers, include_mtp=False):
-    old_groups = list(quantization["config_groups"].values())
-    layers = "(?:" + "|".join(map(str, range(num_layers))) + ")"
-    namespaces = r"model\.language_model|language_model\.model"
-    if include_mtp:
-        namespaces += r"|model"
-    prefix = rf"re:^(?:{namespaces})\.layers\.{layers}\.mlp"
-    result = {}
-    for family, bits, suffix in (
-        ("dense", 8, r"\.(gate|up|down)_proj$"),
-        ("routed", 4, r"\.experts\.\d+\.(gate|up|down)_proj$"),
-        ("shared", 8, r"\.shared_experts\.(gate|up|down)_proj$"),
-    ):
-        candidates = [
-            g for g in old_groups if (g.get("weights") or {}).get("num_bits") == bits
-        ]
-        family_stems = [stem for stem in projections if _family(stem) == family]
-        matched = [
-            g
-            for g in candidates
-            if any(
-                _matches(alias, g["targets"])
-                for stem in family_stems
-                for alias in _aliases(stem)
-            )
-        ]
-        candidates = matched or candidates
-        payloads = {
-            json.dumps({k: v for k, v in g.items() if k != "targets"}, sort_keys=True)
-            for g in candidates
-        }
-        if len(payloads) != 1:
-            raise ValueError(f"Cannot infer an unambiguous {family} scheme")
-        group = copy.deepcopy(candidates[0])
-        _check_scheme(group, bits)
-        group["targets"] = [prefix + suffix]
-        result[family] = group
-    return result
-
-
-def audit_config(folder, *, repair=False, include_mtp=False):
-    """Check header dtype/scale and HF/runtime target coverage; optionally fix config.
-
-    No weight values are read or written. This does not verify NPU kernels,
-    INT4 code ordering, numeric scale values or task accuracy.
-    """
+def audit_config(folder):
+    """Read-only check of this recipe's saved tensors and HF/serving targets."""
     folder = Path(folder)
-    path = folder / "config.json"
-    original = path.read_bytes()
-    config = json.loads(original)
-    owner = config if "quantization_config" in config else config.get("text_config", {})
-    quantization = owner.get("quantization_config")
-    if not quantization or quantization.get("quant_method") != "compressed-tensors":
-        raise ValueError("Expected compressed-tensors quantization_config")
-    if "quantization_config" in config and "quantization_config" in config.get(
-        "text_config", {}
+    config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    quantization = config["quantization_config"]
+    if (
+        quantization.get("quant_method") != "compressed-tensors"
+        or quantization.get("format") != "mixed-precision"
     ):
-        raise ValueError("Duplicate top-level/text_config quantization_config")
-    if quantization.get("format") != "mixed-precision":
-        raise ValueError("Expected mixed-precision checkpoint")
+        raise ValueError("Expected a mixed-precision compressed-tensors checkpoint")
     text = config.get("text_config", config)
-    num_layers = text.get("num_hidden_layers", 0)
-    if not isinstance(num_layers, int) or num_layers < 1:
-        raise ValueError("Missing positive num_hidden_layers")
-    if include_mtp:
-        nextn = text.get("num_nextn_predict_layers", 0) or 0
-        if nextn not in (0, 1):
-            raise ValueError("Expected at most one next-token predictor")
-        num_layers += nextn
+    num_layers = text["num_hidden_layers"] + (
+        text.get("num_nextn_predict_layers", 0) or 0
+    )
     tensors = _metadata(folder)
     projections, counts = _projections(tensors, num_layers)
-    if repair:
-        quantization["config_groups"] = _repair_groups(
-            quantization, projections, num_layers, include_mtp
-        )
     groups = list(quantization["config_groups"].values())
     for name in tensors:
         stem, _, suffix = name.rpartition(".")
@@ -1213,7 +1127,7 @@ def audit_config(folder, *, repair=False, include_mtp=False):
                     raise ValueError(f"Floating MTP projection is targeted: {alias}")
     for stem in projections:
         bits = 4 if ".experts." in stem else 8
-        for alias in _aliases(stem, include_mtp):
+        for alias in _aliases(stem):
             if _matches(alias, quantization.get("ignore", [])):
                 raise ValueError(f"Quantized checkpoint projection is ignored: {alias}")
             matched = [g for g in groups if _matches(alias, g["targets"])]
@@ -1222,34 +1136,9 @@ def audit_config(folder, *, repair=False, include_mtp=False):
                     f"Expected one target match, got {len(matched)}: {alias}"
                 )
             _check_scheme(matched[0], bits)
-    changed = repair and json.loads(original) != config
-    backup = None
-    if changed:
-        if path.read_bytes() != original:
-            raise ValueError(
-                "config.json changed during the audit; retry on the new config"
-            )
-        original_mode = stat.S_IMODE(path.stat().st_mode)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        backup = path.with_name(f"config.json.bak_ct_metadata.{stamp}")
-        with backup.open("xb") as handle:
-            handle.write(original)
-        fd, temporary = tempfile.mkstemp(prefix="config-", suffix=".json", dir=folder)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(config, handle, indent=2, ensure_ascii=False)
-                handle.write("\n")
-            os.chmod(temporary, original_mode)
-            os.replace(temporary, path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
     return dict(
         projections=dict(counts),
         projection_names=frozenset(_aliases(stem)[0] for stem in projections),
-        hf_and_vllm_targets="passed",
-        changed=changed,
-        backup=str(backup) if backup else None,
     )
 
 
@@ -1277,28 +1166,8 @@ def read_raw_calibration(path, limit=None):
     return records if limit is None else records[:limit]
 
 
-def raw_dataloader(records, tokenizer, max_seq_length):
-    from torch.utils.data import DataLoader, Dataset
-
-    class RawDataset(Dataset):
-        def __len__(self):
-            return len(records)
-
-        def __getitem__(self, index):
-            encoded = dict(tokenizer(records[index], return_tensors="pt", padding=True))
-            if encoded["input_ids"].shape[-1] > max_seq_length:
-                raise ValueError(
-                    f"Raw calibration record {index + 1} exceeds length limit"
-                )
-            return encoded
-
-    return DataLoader(RawDataset(), batch_size=None, num_workers=0)
-
-
-def preprocess(model, processor, loader, *, reference_graph=False):
+def preprocess(model, processor, loader):
     """Separate lifecycles guarantee collection uses the rotated model."""
-    from contextlib import nullcontext
-
     from llmcompressor import oneshot
 
     build_glm53_plans(model)  # complete geometry check before the first mutation
@@ -1316,7 +1185,7 @@ def preprocess(model, processor, loader, *, reference_graph=False):
     smoothing = Glm53FlexSmoothModifier()
     logger.info("Starting FlexSmooth")
     started = perf_counter()
-    with calibration_graph(model) if reference_graph else nullcontext():
+    with calibration_graph(model):
         oneshot(
             model=model,
             processor=processor,
@@ -1333,7 +1202,7 @@ def preprocess(model, processor, loader, *, reference_graph=False):
             sequential_offload_device="cpu",
             # Preserve the outputs captured before the smoothing writeback.
             propagate_error=False,
-            moe_calibrate_all_experts=not reference_graph,
+            moe_calibrate_all_experts=False,
             tie_word_embeddings=False,
         )
     logger.info("Finished FlexSmooth ({:.1f}s)", perf_counter() - started)
@@ -1409,44 +1278,48 @@ def load_records(path, num_samples, seed):
 
 
 def make_dataloader(records, processor, max_seq_length):
-    import torch
     from torch.utils.data import DataLoader, Dataset
+
+    tokenizer = getattr(processor, "tokenizer", processor)
 
     class CalibrationDataset(Dataset):
         def __len__(self):
             return len(records)
 
         def __getitem__(self, index):
-            messages, _, line = records[index]
-            encoded = dict(
-                processor.apply_chat_template(
-                    messages,
-                    tokenize=True,
-                    return_dict=True,
-                    return_tensors="pt",
-                    add_generation_prompt=False,
-                    truncation=False,
+            record = records[index]
+            image = False
+            line = index + 1
+            if isinstance(record, str):
+                encoded = dict(tokenizer(record, return_tensors="pt", padding=True))
+            else:
+                messages, image, line = record
+                encoded = dict(
+                    processor.apply_chat_template(
+                        messages,
+                        tokenize=True,
+                        return_dict=True,
+                        return_tensors="pt",
+                        add_generation_prompt=False,
+                        truncation=False,
+                    )
                 )
-            )
             if encoded["input_ids"].shape[-1] > max_seq_length:
                 raise ValueError(
-                    f"Line {line} exceeds --max-seq-length; shorten the sample or "
-                    "adjust image resolution. Do not slice image token sequences."
+                    f"Record {line} exceeds MAX_SEQ_LENGTH; "
+                    "shorten the sample or adjust image resolution"
                 )
             if not all(isinstance(value, torch.Tensor) for value in encoded.values()):
                 raise ValueError("Processor must return tensor-only model inputs")
-            if records[index][1] and not (
-                "pixel_values" in encoded and "image_grid_thw" in encoded
-            ):
+            if image and not {"pixel_values", "image_grid_thw"} <= encoded.keys():
                 raise ValueError("Image sample lost pixel_values/image_grid_thw")
             return encoded
 
-    # Each processor result already includes the text batch dimension and packed
-    # image/grid structure. Do not stack or squeeze these tensors again.
+    # Keep the processor's text batch and packed image/grid dimensions intact.
     return DataLoader(CalibrationDataset(), batch_size=None, num_workers=0)
 
 
-def expected_mlp_projections(config, *, include_mtp=False):
+def expected_mlp_projections(config):
     """Derive the complete backbone scope independently of regex matching."""
     text = config.get("text_config", config)
     if not isinstance(text, dict):
@@ -1463,10 +1336,9 @@ def expected_mlp_projections(config, *, include_mtp=False):
     ):
         raise ValueError("Expected one dense/sparse mlp_layer_types entry per layer")
     experts, shared = text.get("n_routed_experts"), text.get("n_shared_experts")
-    if include_mtp:
-        from types import SimpleNamespace
+    from types import SimpleNamespace
 
-        types = [*types, *(["sparse"] * mtp_count(SimpleNamespace(**text)))]
+    types = [*types, *(["sparse"] * mtp_count(SimpleNamespace(**text)))]
     if "sparse" in types and any(
         not isinstance(value, int) or isinstance(value, bool) or value < 1
         for value in (experts, shared)
@@ -1498,8 +1370,8 @@ def prepare_generation_config(config):
     config.validate(strict=True)
 
 
-def validate_export(output, scope, *, repair=False, include_mtp=False):
-    audit = audit_config(output, repair=repair, include_mtp=include_mtp)
+def validate_export(output, scope):
+    audit = audit_config(output)
     if (
         any(
             audit["projections"].get(name, 0) != count
@@ -1511,7 +1383,18 @@ def validate_export(output, scope, *, repair=False, include_mtp=False):
     return audit
 
 
-def quantize_mlp(model, processor, step=50, *, include_mtp=False):
+def finalize_export(output, scope):
+    path = output / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["architectures"] = ["Glm5NextForConditionalGeneration"]
+    config["quantization_config"]["config_groups"] = scope["config_groups"]
+    if scope["mtp"]:
+        config["quantization_config"]["is_rot_used"] = True
+    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    return validate_export(output, scope)
+
+
+def quantize_mlp(model, processor, step=50):
     """Apply the YAML's three weight quantizers through native data-free oneshot."""
     from compressed_tensors.offload import OffloadCache
 
@@ -1520,11 +1403,9 @@ def quantize_mlp(model, processor, step=50, *, include_mtp=False):
     if any(getattr(m, "quantization_scheme", None) for m in model.modules()):
         raise ValueError("Start from an unquantized floating model")
     config = model.config.get_text_config()
-    count = config.num_hidden_layers
-    if include_mtp:
-        count += mtp_count(config)
+    count = config.num_hidden_layers + mtp_count(config)
     groups = strict_groups(count, step)
-    expected = expected_mlp_projections(model.config.to_dict(), include_mtp=include_mtp)
+    expected = expected_mlp_projections(model.config.to_dict())
     modules = quantized_modules(model, groups)
     missing, extra = (
         sorted(expected.keys() - modules.keys()),
@@ -1571,6 +1452,8 @@ def quantize_mlp(model, processor, step=50, *, include_mtp=False):
     return dict(
         projection_counts=counts,
         projection_names=frozenset(expected),
+        config_groups=groups,
+        mtp=bool(mtp_count(config)),
     )
 
 
@@ -1581,20 +1464,6 @@ def main():
     output = Path(SAVE_DIR).resolve()
     offload = Path(OFFLOAD_DIR or str(output) + "-offload").resolve()
     calibration_file = Path(CALIBRATION_FILE)
-    if PLAN_ONLY:
-        config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-        text = config.get("text_config", config)
-        print(
-            json.dumps(
-                strict_groups(
-                    text["num_hidden_layers"]
-                    + (text.get("num_nextn_predict_layers", 0) or 0),
-                    STEP,
-                ),
-                indent=2,
-            )
-        )
-        return
     if DEVICE.startswith("npu"):
         import torch_npu  # noqa: F401
 
@@ -1607,24 +1476,13 @@ def main():
         prepare_generation_config(GenerationConfig.from_pretrained(source))
     set_seed(42)
     processor = AutoProcessor.from_pretrained(source)
-    tokenizer = getattr(processor, "tokenizer", processor)
-    if CALIBRATION_FORMAT == "messages":
-        loader = make_dataloader(records, processor, MAX_SEQ_LENGTH)
-    else:
-        loader = raw_dataloader(records, tokenizer, MAX_SEQ_LENGTH)
-    # Check actual input lengths and image tensors before modifying weights.
-    for _ in loader:
-        pass
-    if CALIBRATION_CHECK_ONLY:
-        print(json.dumps(dict(calibration_check="passed", samples=len(records))))
-        return
+    loader = make_dataloader(records, processor, MAX_SEQ_LENGTH)
     offload.mkdir(parents=True, exist_ok=True)
     logger.info("Loading source model")
     started = perf_counter()
     model = load_recipe_model(
         source,
         torch.bfloat16,
-        linearize_after_load=LINEARIZE_AFTER_LOAD,
         offload_folder=str(offload),
         device_map={"": "cpu"} if DEVICE == "cpu" else "auto_offload",
     )
@@ -1632,19 +1490,12 @@ def main():
     prepare_generation_config(model.generation_config)
     model.eval()
     model.config.get_text_config().use_cache = False
-    preprocess(model, processor, loader, reference_graph=True)
-    result = quantize_mlp(model, processor, STEP, include_mtp=True)
+    preprocess(model, processor, loader)
+    result = quantize_mlp(model, processor, STEP)
     logger.info("Saving quantized model")
     started = perf_counter()
     model.save_pretrained(output, save_compressed=True, max_shard_size="4GB")
-    exported_config = json.loads((output / "config.json").read_text(encoding="utf-8"))
-    exported_config["architectures"] = ["Glm5NextForConditionalGeneration"]
-    if mtp_count(model.config.get_text_config()):
-        exported_config["quantization_config"]["is_rot_used"] = True
-    (output / "config.json").write_text(
-        json.dumps(exported_config, indent=2) + "\n", encoding="utf-8"
-    )
-    validate_export(output, result, repair=True, include_mtp=True)
+    finalize_export(output, result)
     processor.save_pretrained(output)
     logger.info("Saved and validated {} ({:.1f}s)", output, perf_counter() - started)
 

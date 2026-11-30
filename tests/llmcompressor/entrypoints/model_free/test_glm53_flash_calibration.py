@@ -102,11 +102,10 @@ def test_calibration_attention_uses_token_zero_and_restores_on_failure(
     assert "forward" not in model.__dict__
 
 
-@pytest.mark.parametrize("linearize_after_load", [False, True])
 def test_mtp_load_uses_independent_backbone_copies_and_rejects_missing_weights(
-    tmp_path, modules, linearize_after_load
+    tmp_path, modules
 ):
-    if not linearize_after_load and importlib.util.find_spec("torchvision") is None:
+    if importlib.util.find_spec("torchvision") is None:
         pytest.skip(
             "Native Transformers patch loader requires torchvision "
             "in this CPU environment"
@@ -125,7 +124,6 @@ def test_mtp_load_uses_independent_backbone_copies_and_rejects_missing_weights(
         source,
         torch.float32,
         device_map={"": "cpu"},
-        linearize_after_load=linearize_after_load,
     )
     layer = restored.model.language_model.layers[2]
     for duplicate, original in (
@@ -145,7 +143,6 @@ def test_mtp_load_uses_independent_backbone_copies_and_rejects_missing_weights(
             source,
             torch.float32,
             device_map={"": "cpu"},
-            linearize_after_load=linearize_after_load,
         )
 
 

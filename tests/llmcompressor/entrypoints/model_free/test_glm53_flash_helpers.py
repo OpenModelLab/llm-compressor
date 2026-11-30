@@ -21,9 +21,9 @@ def example_module():
 
 
 def test_config_keeps_mlp_scope_and_excludes_unloaded_mtp():
-    from glm53_flash_w4a8c8_quarot_flex_ssz_example import make_config_groups
+    from glm53_flash_w4a8c8_quarot_flex_ssz_example import strict_groups
 
-    groups = make_config_groups(2)
+    groups = strict_groups(2, 50)
     for group in groups.values():
         assert group["weights"]["strategy"] == "channel"
         assert group["weights"]["actorder"] is None

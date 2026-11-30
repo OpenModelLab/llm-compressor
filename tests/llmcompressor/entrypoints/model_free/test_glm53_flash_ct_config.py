@@ -2,7 +2,6 @@
 
 import copy
 import json
-import stat
 from pathlib import Path
 
 import pytest
@@ -24,23 +23,7 @@ def repair_module():
 
 @pytest.fixture
 def checkpoint(tmp_path):
-    groups = {}
-    for name, bits, suffix in (
-        ("dense", 8, r"\.(gate|up|down)_proj$"),
-        ("routed", 4, r"\.experts\.\d+\.(gate|up|down)_proj$"),
-        ("shared", 8, r"\.shared_experts\.(gate|up|down)_proj$"),
-    ):
-        groups[name] = dict(
-            targets=[
-                r"re:^(?:model\.language_model|language_model\.model)"
-                r"\.layers\.(?:0|1)\.mlp" + suffix
-            ],
-            format="pack-quantized" if bits == 4 else "int-quantized",
-            weights=dict(num_bits=bits, type="int", strategy="channel", symmetric=True),
-            input_activations=dict(
-                num_bits=8, type="int", strategy="token", symmetric=True, dynamic=True
-            ),
-        )
+    groups = repair_module().strict_groups(2, 50)
     config = dict(
         text_config=dict(num_hidden_layers=2),
         quantization_config=dict(
@@ -80,17 +63,18 @@ def write_config(folder, config):
 
 
 @pytest.mark.parametrize("failure", ["hf_regex", "missing_shared"])
-def test_repair_preserves_weights_metadata_and_mtp_scope(checkpoint, failure):
+def test_finalize_uses_recipe_groups_and_preserves_weight_files(checkpoint, failure):
     folder, config, tensors = checkpoint
     module = repair_module()
     groups = config["quantization_config"]["config_groups"]
+    expected_groups = copy.deepcopy(groups)
     if failure == "missing_shared":
         del groups["shared"]
     else:
         for group in groups.values():
             group["targets"] = [
                 target.replace(
-                    r"(?:model\.language_model|language_model\.model)",
+                    r"(?:model\.language_model|language_model\.model|model)",
                     r"model\.language_model",
                 )
                 for target in group["targets"]
@@ -100,29 +84,33 @@ def test_repair_preserves_weights_metadata_and_mtp_scope(checkpoint, failure):
         }
     write_config(folder, config)
     before = (folder / "config.json").read_bytes()
-    before_mode = stat.S_IMODE((folder / "config.json").stat().st_mode)
     weights = (folder / "model.safetensors").read_bytes()
     with pytest.raises(ValueError, match="Expected one target match"):
         module.audit_config(folder)
     assert (folder / "config.json").read_bytes() == before
-    result = module.audit_config(folder, repair=True)
-    assert result["projections"] == dict(dense=3, routed=3, shared=3)
-    assert Path(result["backup"]).read_bytes() == before
-    assert stat.S_IMODE((folder / "config.json").stat().st_mode) == before_mode
+    scope = dict(
+        config_groups=expected_groups,
+        mtp=False,
+        projection_counts=dict(dense=3, routed=3, shared=3),
+        projection_names=frozenset(
+            name.removesuffix(".weight_scale")
+            for name in tensors
+            if name.endswith(".weight_scale")
+        ),
+    )
+    result = module.finalize_export(folder, scope)
+    assert result["projections"] == scope["projection_counts"]
     assert (folder / "model.safetensors").read_bytes() == weights
     updated = json.loads((folder / "config.json").read_text())
     expected = copy.deepcopy(config)
-    expected["quantization_config"]["config_groups"] = updated["quantization_config"][
-        "config_groups"
-    ]
+    expected["architectures"] = ["Glm5NextForConditionalGeneration"]
+    expected["quantization_config"]["config_groups"] = expected_groups
     assert updated == expected
+    assert not list(folder.glob("*.bak_ct_metadata.*"))
     mtp = "model.language_model.layers.2.mlp.experts.0.up_proj"
     assert not any(
-        module._matches(mtp, group["targets"])
-        for group in updated["quantization_config"]["config_groups"].values()
+        module._matches(mtp, group["targets"]) for group in expected_groups.values()
     )
-    assert module.audit_config(folder)["changed"] is False
-    assert module.audit_config(folder, repair=True)["changed"] is False
 
 
 @pytest.mark.parametrize(
@@ -165,23 +153,17 @@ def test_group_names_do_not_affect_matching(checkpoint):
     assert module.audit_config(folder) == expected
 
 
-def test_broad_mtp_target_is_restricted_by_repair(checkpoint):
+def test_broad_mtp_target_is_rejected_without_writing(checkpoint):
     folder, config, _ = checkpoint
     for group in config["quantization_config"]["config_groups"].values():
         group["targets"] = [
-            target.replace(
-                r"re:^(?:model\.language_model|language_model\.model)"
-                r"\.layers\.(?:0|1)\.mlp",
-                r"re:.*\.mlp",
-            )
-            for target in group["targets"]
+            r"re:.*\.mlp" + target.split(r"\.mlp", 1)[1] for target in group["targets"]
         ]
     write_config(folder, config)
-    module = repair_module()
+    before = (folder / "config.json").read_bytes()
     with pytest.raises(ValueError, match="Floating MTP projection is targeted"):
-        module.audit_config(folder)
-    assert module.audit_config(folder, repair=True)["changed"] is True
-    assert module.audit_config(folder)["changed"] is False
+        repair_module().audit_config(folder)
+    assert (folder / "config.json").read_bytes() == before
 
 
 def test_index_missing_key_rejected(checkpoint):
@@ -192,5 +174,5 @@ def test_index_missing_key_rejected(checkpoint):
         json.dumps(dict(weight_map=weight_map)), encoding="utf-8"
     )
     with pytest.raises(ValueError, match="index and shard keys differ"):
-        repair_module().audit_config(folder, repair=True)
+        repair_module().audit_config(folder)
     assert not list(folder.glob("*.bak_ct_metadata.*"))
