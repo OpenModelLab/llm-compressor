@@ -8,9 +8,14 @@ Image messages are an explicit data extension to the raw-token reference.
 
 import argparse
 import hashlib
+import importlib
+import importlib.metadata
 import json
 import math
 import os
+import random
+import re
+import sys
 from pathlib import Path
 from time import perf_counter
 
@@ -124,6 +129,305 @@ def _json_safe(value):
     return value
 
 
+def quantized_modules(model, groups):
+    import torch
+
+    patterns = [re.compile(t[3:]) for g in groups.values() for t in g["targets"]]
+    modules = {
+        name: module
+        for name, module in model.named_modules()
+        if any(p.fullmatch(name) for p in patterns)
+    }
+    if not modules or not any(".experts." in name for name in modules):
+        raise ValueError("No linearized GLM backbone experts matched the recipe")
+    if any(not isinstance(module, torch.nn.Linear) for module in modules.values()):
+        raise ValueError("Quantized targets must be per-expert 2D Linear modules")
+    return modules
+
+
+def load_records(path, num_samples, seed, allow_text_only=False):
+    records = []
+    for line_number, line in enumerate(
+        path.read_text(encoding="utf-8").splitlines(), 1
+    ):
+        if not line.strip():
+            continue
+        record = json.loads(line)
+        messages = record.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise ValueError(f"Line {line_number}: expected non-empty messages")
+        has_image = False
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, str):
+                continue
+            if not isinstance(content, list) or not content:
+                raise ValueError(f"Line {line_number}: invalid message content")
+            for block in content:
+                if block.get("type") == "image":
+                    has_image = True
+                    image = block.get("image")
+                    if not isinstance(image, str) or not image:
+                        raise ValueError(f"Line {line_number}: image path is required")
+                    if "://" not in image and not image.startswith("data:"):
+                        image_path = Path(image)
+                        if not image_path.is_absolute():
+                            image_path = path.parent / image_path
+                        if not image_path.is_file():
+                            raise ValueError(f"Missing calibration image: {image_path}")
+                        block["image"] = str(image_path.resolve())
+                elif block.get("type") != "text":
+                    raise ValueError(
+                        "Use HF text/image content blocks for this example"
+                    )
+        records.append((messages, has_image, line_number))
+    if not records:
+        raise ValueError("Calibration JSONL is empty")
+    random.Random(seed).shuffle(records)
+    records = records[:num_samples]
+    modalities = {item[1] for item in records}
+    if len(modalities) != 1:
+        raise ValueError(
+            "Use an all-image or all-text calibration file: mixed forward branches "
+            "are not safe with a single sequential trace"
+        )
+    if modalities == {False} and not allow_text_only:
+        raise ValueError(
+            "MMMU calibration needs images; use --allow-text-only for probes"
+        )
+    return records
+
+
+def make_dataloader(records, processor, max_seq_length):
+    import torch
+    from torch.utils.data import DataLoader, Dataset
+
+    class CalibrationDataset(Dataset):
+        def __len__(self):
+            return len(records)
+
+        def __getitem__(self, index):
+            messages, _, line = records[index]
+            encoded = dict(
+                processor.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                    add_generation_prompt=False,
+                    truncation=False,
+                )
+            )
+            if encoded["input_ids"].shape[-1] > max_seq_length:
+                raise ValueError(
+                    f"Line {line} exceeds --max-seq-length; shorten the sample or "
+                    "adjust image resolution. Do not slice image token sequences."
+                )
+            if not all(isinstance(value, torch.Tensor) for value in encoded.values()):
+                raise ValueError("Processor must return tensor-only model inputs")
+            if records[index][1] and not (
+                "pixel_values" in encoded and "image_grid_thw" in encoded
+            ):
+                raise ValueError("Image sample lost pixel_values/image_grid_thw")
+            return encoded
+
+    # Each processor result already includes the text batch dimension and packed
+    # image/grid structure. Do not stack or squeeze these tensors again.
+    return DataLoader(CalibrationDataset(), batch_size=None, num_workers=0)
+
+
+def make_ssz_groups(num_layers, step):
+    from glm53_flash_quantization import make_config_groups
+
+    groups = make_config_groups(num_layers)
+    groups["routed"]["weights"].update(observer="ssz", observer_kwargs={"step": step})
+    return groups
+
+
+def expected_mlp_projections(config, *, include_mtp=False):
+    """Derive the complete backbone scope independently of regex matching."""
+    text = config.get("text_config", config)
+    if not isinstance(text, dict):
+        raise ValueError("Expected a GLM text config")
+    layers = text.get("num_hidden_layers")
+    types = text.get("mlp_layer_types")
+    if (
+        not isinstance(layers, int)
+        or isinstance(layers, bool)
+        or layers < 1
+        or not isinstance(types, (list, tuple))
+        or len(types) != layers
+        or any(kind not in ("dense", "sparse") for kind in types)
+    ):
+        raise ValueError("Expected one dense/sparse mlp_layer_types entry per layer")
+    experts, shared = text.get("n_routed_experts"), text.get("n_shared_experts")
+    if include_mtp:
+        from types import SimpleNamespace
+
+        from glm53_flash_calibration import mtp_count
+
+        types = [*types, *(["sparse"] * mtp_count(SimpleNamespace(**text)))]
+    if "sparse" in types and any(
+        not isinstance(value, int) or isinstance(value, bool) or value < 1
+        for value in (experts, shared)
+    ):
+        raise ValueError("Sparse GLM layers require positive routed/shared counts")
+    expected = {}
+    for index, kind in enumerate(types):
+        prefix = f"model.language_model.layers.{index}.mlp"
+        stems = (
+            [(prefix, "dense")]
+            if kind == "dense"
+            else [
+                *[(f"{prefix}.experts.{i}", "routed") for i in range(experts)],
+                (f"{prefix}.shared_experts", "shared"),
+            ]
+        )
+        for stem, family in stems:
+            for projection in ("gate", "up", "down"):
+                expected[f"{stem}.{projection}_proj"] = family
+    return expected
+
+
+def build_modifiers(groups, step):
+    from llmcompressor.modifiers.quantization import QuantizationModifier, SSZModifier
+
+    return {
+        family: SSZModifier(config_groups={family: groups[family]}, step=step)
+        if family == "routed"
+        else QuantizationModifier(config_groups={family: groups[family]})
+        for family in ("dense", "routed", "shared")
+    }
+
+
+def prepare_generation_config(config):
+    # Preserve GLM sampling fields while making strict save validation succeed.
+    if (
+        config.top_p is not None or config.temperature is not None
+    ) and not config.do_sample:
+        config.do_sample = True
+    config.validate(strict=True)
+
+
+def environment_report():
+    versions = {}
+    for package in (
+        "llmcompressor",
+        "compressed-tensors",
+        "transformers",
+        "torch",
+        "torch-npu",
+        "torchvision",
+    ):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            versions[package] = None
+    return dict(
+        python=sys.version,
+        packages=versions,
+        imported_modules={
+            name: str(importlib.import_module(name).__file__)
+            for name in ("llmcompressor", "compressed_tensors", "transformers", "torch")
+        },
+    )
+
+
+def validate_export(output, scope, *, repair=False, include_mtp=False):
+    from glm53_flash_ct_config import audit_config
+
+    audit = audit_config(output, repair=repair, include_mtp=include_mtp)
+    if (
+        any(
+            audit["projections"].get(name, 0) != count
+            for name, count in scope["projection_counts"].items()
+        )
+        or audit.get("projection_names_sha256") != scope["projection_names_sha256"]
+    ):
+        raise ValueError("Exported MLP scope differs from the validated source scope")
+    return audit
+
+
+def quantize_mlp(model, processor, step=50, *, strict_recipe=False, include_mtp=False):
+    """Apply the YAML's three weight quantizers through native data-free oneshot."""
+    from compressed_tensors.offload import OffloadCache
+
+    from llmcompressor import oneshot
+
+    if step < 1:
+        raise ValueError("step must be positive")
+    if any(getattr(m, "quantization_scheme", None) for m in model.modules()):
+        raise ValueError("Start from an unquantized floating model")
+    config = model.config.get_text_config()
+    count = config.num_hidden_layers
+    if include_mtp:
+        from glm53_flash_calibration import mtp_count
+
+        count += mtp_count(config)
+    groups = make_ssz_groups(count, step)
+    if strict_recipe:
+        from glm53_flash_quantization import strict_groups
+
+        groups = strict_groups(count, step)
+    expected = expected_mlp_projections(model.config.to_dict(), include_mtp=include_mtp)
+    modules = quantized_modules(model, groups)
+    missing, extra = (
+        sorted(expected.keys() - modules.keys()),
+        sorted(modules.keys() - expected.keys()),
+    )
+    if missing or extra:
+        raise ValueError(
+            f"Incomplete MLP scope: missing={missing[:5]}, extra={extra[:5]}"
+        )
+    with OffloadCache.disable_onloading():
+        for name, module in modules.items():
+            if module.weight.ndim != 2 or not module.weight.is_floating_point():
+                raise ValueError(f"Expected floating 2D source projection: {name}")
+    counts = {name: 0 for name in groups}
+    for name in modules:
+        family = (
+            "routed"
+            if ".experts." in name
+            else "shared"
+            if ".shared_experts." in name
+            else "dense"
+        )
+        counts[family] += 1
+    timings = {}
+    if strict_recipe:
+        from llmcompressor.modifiers.quantization import QuantizationModifier
+
+        modifiers = {
+            family: QuantizationModifier(config_groups={family: groups[family]})
+            for family in groups
+        }
+    else:
+        modifiers = build_modifiers(groups, step)
+    model.eval()
+    for family in ("dense", "routed", "shared"):
+        if not counts[family]:
+            timings[family] = 0.0
+            continue
+        started = perf_counter()
+        print(f"Starting {family}: {counts[family]} projections", flush=True)
+        oneshot(
+            model=model,
+            processor=processor,
+            recipe=modifiers[family],
+            pipeline="datafree",
+            tie_word_embeddings=False,
+        )
+        timings[family] = perf_counter() - started
+        print(f"Finished {family}: {timings[family]:.1f}s", flush=True)
+    return dict(
+        projection_counts=counts,
+        quantization_seconds=timings,
+        projection_names_sha256=hashlib.sha256(
+            "\n".join(sorted(expected)).encode()
+        ).hexdigest(),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
@@ -188,7 +492,6 @@ def main():
     if mtp and args.disable_mtp:
         parser.error("The complete recipe includes MTP; omit --disable-mtp")
     from glm53_flash_quantization import strict_groups
-    from glm53_flash_w4a8c8_ssz_example import expected_mlp_projections
 
     expected_mlp_projections(config, include_mtp=True)
     if args.plan_only:
@@ -230,8 +533,6 @@ def main():
     if not args.save_dir or not args.calibration_file:
         parser.error("--save-dir and --calibration-file are required")
     if args.calibration_format == "messages":
-        from glm53_flash_w4a8c8_gptq_example import load_records
-
         records = load_records(
             args.calibration_file, args.num_calibration_samples or 2**63 - 1, 42
         )
@@ -270,12 +571,6 @@ def main():
             "CPU mode requires accelerators hidden; avoid implicit device selection"
         )
     from glm53_flash_calibration import load_recipe_model
-    from glm53_flash_w4a8c8_ssz_example import (
-        environment_report,
-        prepare_generation_config,
-        quantize_mlp,
-        validate_export,
-    )
 
     if (source / "generation_config.json").exists():
         prepare_generation_config(GenerationConfig.from_pretrained(source))
@@ -283,8 +578,6 @@ def main():
     processor = AutoProcessor.from_pretrained(source)
     tokenizer = getattr(processor, "tokenizer", processor)
     if args.calibration_format == "messages":
-        from glm53_flash_w4a8c8_gptq_example import make_dataloader
-
         loader = make_dataloader(records, processor, args.max_seq_length)
     else:
         loader = raw_dataloader(records, tokenizer, args.max_seq_length)
@@ -450,8 +743,6 @@ def main():
                 "glm53_flash_preprocessing.py",
                 "glm53_flash_calibration.py",
                 "glm53_flash_quantization.py",
-                "glm53_flash_w4a8c8_ssz_example.py",
-                "glm53_flash_w4a8c8_gptq_example.py",
                 "glm53_flash_ct_config.py",
             )
         },

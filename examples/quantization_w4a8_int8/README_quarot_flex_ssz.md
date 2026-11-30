@@ -44,8 +44,8 @@ ASCEND_RT_VISIBLE_DEVICES=0 python "$ENTRY" \
 
 以上为原48条文本的同输入对照。256图文校准已支持单层 MTP，算法链保持不变，属于数据扩展，不能称同输入对标。图文校准显式使用
 `--calibration-format messages --num-calibration-samples 256`，输入为已有的
-messages JSONL，图片路径相对 JSONL 所在目录。复用 GPTQ 示例的 processor
-loader，每个样本都须包含真实图片，不接受纯文本与图文混合前向分支。
+messages JSONL，图片路径相对 JSONL 所在目录。由当前入口直接完成 processor
+输入构造，每个样本都须包含真实图片，不接受纯文本与图文混合前向分支。
 通过 AutoProcessor chat template 生成完整图文 tensor，不丢弃像素或图像 grid。
 
 正式量化前，在同一命令末尾加 `--calibration-check-only`：只运行 processor
@@ -54,7 +54,7 @@ loader，每个样本都须包含真实图片，不接受纯文本与图文混�
 包含像素 tensor 的全输入哈希。messages 模式使用 seed=42 的确定性排序；这是
 独立于原 raw 文本的校准实验，五阶段算法不变。
 
-源、输出、offload 目录须相互独立，后两者使用新目录。同步入口时也须同步 `glm53_flash_calibration.py`、`glm53_flash_preprocessing.py`、`glm53_flash_quantization.py`、SSZ helper、GPTQ loader 和 CT config auditor。
+源、输出、offload 目录须相互独立，后两者使用新目录。同步入口时也须同步 `glm53_flash_calibration.py`、`glm53_flash_preprocessing.py`、`glm53_flash_quantization.py`和 `glm53_flash_ct_config.py`。
 
 不传 `--flex-loss-chunk-tokens`：完整入口已切换严格 full-tensor 搜索，显式分块参数会报错。相对旧分块实现，峰值内存可能增加；OOM 不会自动改为近似搜索或丢弃 token。`--linearize-after-load` 是显式加载兼容选项，不是默认路径的验收证明。
 

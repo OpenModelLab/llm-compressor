@@ -3,9 +3,10 @@
 When adding or changing a GLM example that calls `model.save_pretrained`:
 
 - Check the inherited `model.generation_config` for strict save compatibility.
-- For the GLM sampling-field issue, follow the existing GPTQ/AWQ guard before
-  saving: when `top_p` or `temperature` is not None and `do_sample` is false,
-  set `do_sample = True`. Preserve the source sampling field values.
+- For the GLM sampling-field issue, follow `prepare_generation_config` in the
+  current QuaRot-FlexSmooth-SSZ example before saving: when `top_p` or
+  `temperature` is not None and `do_sample` is false, set `do_sample = True`.
+  Preserve the source sampling field values.
 - Explain that this guard also covers neutral defaults and changes the saved
   Transformers default to sampling. Evaluation requests must keep their sampling
   settings explicit. Do not apply it blindly to unrelated models.

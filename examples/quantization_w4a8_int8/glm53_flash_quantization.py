@@ -108,9 +108,37 @@ class StrictSSZObserver(_StrictWeightObserver):
     method = "ssz"
 
 
-def strict_groups(num_layers, step):
-    from glm53_flash_w4a8c8_gptq_example import make_config_groups
+def make_config_groups(num_layers):
+    if num_layers < 1:
+        raise ValueError("num_layers must be positive")
+    layers = "(?:" + "|".join(str(i) for i in range(num_layers)) + ")"
+    prefix = rf"re:^model\.language_model\.layers\.{layers}\.mlp"
+    groups = {}
+    for name, bits, suffix in (
+        ("routed", 4, r"\.experts\.\d+\.(gate|up|down)_proj$"),
+        ("dense", 8, r"\.(gate|up|down)_proj$"),
+        ("shared", 8, r"\.shared_experts\.(gate|up|down)_proj$"),
+    ):
+        groups[name] = dict(
+            targets=[prefix + suffix],
+            weights=dict(
+                num_bits=bits,
+                type="int",
+                strategy="channel",
+                symmetric=True,
+                dynamic=False,
+                observer="memoryless_minmax",
+                actorder=None,
+            ),
+            input_activations=dict(
+                num_bits=8, type="int", strategy="token", symmetric=True, dynamic=True
+            ),
+            format="pack-quantized" if bits == 4 else "int-quantized",
+        )
+    return groups
 
+
+def strict_groups(num_layers, step):
     groups = make_config_groups(num_layers)
     for name, group in groups.items():
         group["weights"]["observer"] = (
