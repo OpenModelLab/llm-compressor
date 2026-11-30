@@ -45,8 +45,6 @@ cd /vllm-workspace/llm-compressor
 ASCEND_RT_VISIBLE_DEVICES=0 python examples/quantization_w4a8_int8/glm53_flash_w4a8c8_quarot_flex_ssz_example.py
 ```
 
-`PLAN_ONLY=True` 只打印三组量化配置，正式量化时设回 `False`。
-
 输入为 JSON 字符串列表、每行一个 JSON 字符串，或含 `inputs_pretokenized` 字段的 JSONL；逐条直接 tokenize，保留文件顺序，不加 chat template。不静默截断超长样本。对标时使用原始48条文本，样本范围或文本变更须作为独立实验记录。不要使用正式评测题校准。
 
 以上为原48条文本的同输入对照。256图文校准已支持单层 MTP，算法链保持不变，属于数据扩展，不能称同输入对标。图文校准显式使用
@@ -55,21 +53,21 @@ messages JSONL，图片路径相对 JSONL 所在目录。由当前入口直接�
 输入构造，每个样本都须包含真实图片，不接受纯文本与图文混合前向分支。
 通过 AutoProcessor chat template 生成完整图文 tensor，不丢弃像素或图像 grid。
 
-正式量化前，可设置 `CALIBRATION_CHECK_ONLY=True`：只运行 processor
-检查全部样本、图片输入及展开后的长度，不加载模型权重。图像展开后超长直接
-报错，不切断图片 token；不计算输入哈希。messages 模式使用 seed=42 的确定性排序；这是
+每个样本在实际校准加载时检查图片输入及展开后的长度，不再提前重复遍历校准集。
+图像展开后超长直接报错，不切断图片 token；不计算输入哈希。
+messages 模式使用 seed=42 的确定性排序；这是
 独立于原 raw 文本的校准实验，五阶段算法不变。
 
-正式量化时将 `CALIBRATION_CHECK_ONLY` 设回 `False`。源、输出、offload 目录须相互独立，后两者使用新目录，由使用者配置，脚本不再校验这些参数。模型校准、预处理、量化和 CT 审计实现均已合并到主入口；同步该 example 即可，仍需安装配套的 llm-compressor、compressed-tensors 和 Transformers。
+运行脚本直接执行量化，不提供预览或仅检查模式。源、输出、offload 目录须相互独立，后两者使用新目录，由使用者配置，脚本不再校验这些参数。模型校准、预处理、量化和 CT 审计实现均已合并到主入口；同步该 example 即可，仍需安装配套的 llm-compressor、compressed-tensors 和 Transformers。
 
-FlexSmooth 始终执行严格 full-tensor 搜索，不提供分块选项。相对旧分块实现，峰值内存可能增加；OOM 不会自动改为近似搜索或丢弃 token。`LINEARIZE_AFTER_LOAD=True` 是显式加载兼容选项，不是默认路径的验收证明。
+FlexSmooth 始终执行严格 full-tensor 搜索，不提供分块选项。相对旧分块实现，峰值内存可能增加；OOM 不会自动改为近似搜索或丢弃 token。所有设备统一使用原生 `load_context` 加载和转换 MoE。
 
 ## 保存与验收
 
 - 仅输出阶段开始、结束、耗时和最终保存路径；不生成详细校准报告、输入/源码哈希、旋转矩阵或平滑尺度诊断文件，不缓存逐层搜索诊断数据。
-- 离线变换已折叠进正常权重和 norm gain。保留变换状态标记及导出后实际 tensor、量化配置和投影范围的一致性检查；必要的 CT 配置修复会先备份原配置。KV 由服务动态量化，保留 `--kv-cache-dtype int8` 及相应 indexer INT8 配置。
+- 离线变换已折叠进正常权重和 norm gain。导出直接写入本次配方的 dense/routed/shared 三组配置及 HF、推理端命名空间，随后只读检查实际 tensor、scale、量化配置和投影范围；不再推断或修复任意旧产物，也不生成配置备份。KV 由服务动态量化，保留 `--kv-cache-dtype int8` 及相应 indexer INT8 配置。
 - sampling 保存 guard 在 top_p/temperature 非 None 且 do_sample=false 时设 true，保留原值，也覆盖中性默认值。评测请求必须显式指定采样设置。
 - 输出 config.architectures 恢复为标准 `Glm5NextForConditionalGeneration`，不要求推理端导入本示例模型类；MTP 位于 `model.language_model.layers.<num_hidden_layers>`，没有重复 `mtp.*` 权重子树。
 - 有 MTP 时，真实 checkpoint 包含 `rot.weight = Qᵀ diag(原最终norm gamma) Q`，config 的 `is_rot_used=true` 供后端在 MTP hnorm 前应用；这是实际模型权重，继续保留。
 
-本地验证覆盖文本/图像浮点 logits、保存重载、真实 sequential 校准、完整 CLI、FP32/BF16 权重经 oneshot/CT 导出后 scale/整数码逐值检查。真实全模型 NPU、稀疏检索、SFA 吸收、动态 C8、TP/EP、graph 与任务精度仍须目标机器验收，不能仅从 shape 推断通过。
+本地验证覆盖文本/图像浮点 logits、保存重载、真实 sequential 校准、完整示例执行、FP32/BF16 权重经 oneshot/CT 导出后 scale/整数码逐值检查。真实全模型 NPU、稀疏检索、SFA 吸收、动态 C8、TP/EP、graph 与任务精度仍须目标机器验收，不能仅从 shape 推断通过。

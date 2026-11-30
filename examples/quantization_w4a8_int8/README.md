@@ -23,13 +23,17 @@ ASCEND_RT_VISIBLE_DEVICES=10 python \
   examples/quantization_w4a8_int8/glm53_flash_w4a8c8_quarot_flex_ssz_example.py
 ```
 
-No command-line arguments are required. Set `CALIBRATION_CHECK_ONLY=True` to
-validate processor inputs, image tensors and lengths without loading model
-weights; set it back to `False` for quantization. `PLAN_ONLY=True` prints the
-quantization groups. `LINEARIZE_AFTER_LOAD` selects the optional loading path.
+No command-line arguments are required. Running the file loads the model,
+calibrates, quantizes and saves it. The calibration loader checks image tensors
+and sequence lengths as it consumes each sample. All devices use native
+`load_context` for model loading and MoE conversion.
 Use distinct source/output/offload directories and a fresh output directory;
 the example no longer validates these configuration values. Start from the
 original unquantized, untransformed BF16 source. MTP is included when present.
+
+Export writes the recipe's three known groups with HF and serving namespaces,
+then checks saved tensor metadata and projection coverage. This entrypoint does
+not repair arbitrary existing checkpoints or generate configuration backups.
 
 The model uses MLP-only weight quantization. Attention, KDA, indexer, router,
 vision, mHC and heads remain floating; required offline rotations and smoothing

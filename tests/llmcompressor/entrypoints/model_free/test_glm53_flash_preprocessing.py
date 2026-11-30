@@ -102,7 +102,7 @@ def test_real_quarot_flex_ssz_lifecycles_and_ct_export(
     tmp_path, example_modules, monkeypatch
 ):
     preprocessing, example = example_modules
-    from glm53_flash_w4a8c8_quarot_flex_ssz_example import quantize_mlp, validate_export
+    from glm53_flash_w4a8c8_quarot_flex_ssz_example import finalize_export, quantize_mlp
 
     model, helper = tiny_glm(tmp_path)
     batch = next(iter(helper.tiny_batches()))
@@ -133,7 +133,7 @@ def test_real_quarot_flex_ssz_lifecycles_and_ct_export(
     scope = quantize_mlp(model, helper.tiny_tokenizer(), step=3)
     output = tmp_path / "ct"
     model.save_pretrained(output, save_compressed=True)
-    audit = validate_export(output, scope, repair=True)
+    audit = finalize_export(output, scope)
     assert audit["projections"] == dict(dense=3, routed=6, shared=3)
     tensors = {}
     for shard in output.glob("model*.safetensors"):
@@ -214,6 +214,9 @@ def test_raw_calibration_preserves_order_and_rejects_messages(
 def test_example_exports_quantized_model(
     tmp_path, example_modules, monkeypatch, calibration_format, with_mtp
 ):
+    if importlib.util.find_spec("torchvision") is None:
+        pytest.skip("Native Transformers patch loader requires torchvision")
+
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from tokenizers.pre_tokenizers import Whitespace
@@ -296,7 +299,6 @@ def test_example_exports_quantized_model(
         NUM_CALIBRATION_SAMPLES=1,
         DEVICE="cpu",
         STEP=3,
-        LINEARIZE_AFTER_LOAD=True,
     ).items():
         monkeypatch.setattr(example, name, value)
     example.main()
@@ -330,7 +332,7 @@ def test_example_exports_quantized_model(
         assert json.loads((output / "config.json").read_text())["architectures"] == [
             "Glm5NextForConditionalGeneration"
         ]
-    assert example.audit_config(output, include_mtp=True)["projections"] == dict(
+    assert example.audit_config(output)["projections"] == dict(
         dense=3, routed=12 if with_mtp else 6, shared=6 if with_mtp else 3
     )
     assert GenerationConfig.from_pretrained(output).do_sample is True
@@ -340,53 +342,14 @@ def test_example_exports_quantized_model(
     )
 
 
-def test_calibration_precheck_does_not_load_model_weights(
-    tmp_path, example_modules, monkeypatch, capsys
-):
-    import glm53_flash_w4a8c8_quarot_flex_ssz_example as loader_module
-    from transformers import AutoProcessor
-
-    _, example = example_modules
-    _, helper = tiny_glm(tmp_path)
-    output = tmp_path / "check-output"
-    calibration = tmp_path / "raw.jsonl"
-    calibration.write_text('"one two three"\n')
-    monkeypatch.setattr(
-        AutoProcessor, "from_pretrained", lambda *a, **kw: helper.tiny_tokenizer()
-    )
-
-    def forbidden_load(*args, **kwargs):
-        raise AssertionError("Precheck must not load model weights")
-
-    monkeypatch.setattr(loader_module, "load_recipe_model", forbidden_load)
-    for name, value in dict(
-        MODEL_ID=str(tmp_path / "source"),
-        SAVE_DIR=str(output),
-        OFFLOAD_DIR=None,
-        CALIBRATION_FILE=str(calibration),
-        CALIBRATION_FORMAT="raw",
-        NUM_CALIBRATION_SAMPLES=1,
-        DEVICE="cpu",
-        CALIBRATION_CHECK_ONLY=True,
-    ).items():
-        monkeypatch.setattr(example, name, value)
-    capsys.readouterr()
-    example.main()
-    report = json.loads(capsys.readouterr().out)
-    assert report["calibration_check"] == "passed"
-    assert report["samples"] == 1
-    assert not output.exists()
-    assert not output.with_name(output.name + "-offload").exists()
-
-
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_weight_qparams_codes_survive_native_ct_export(
     tmp_path, example_modules, dtype
 ):
     from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
     from glm53_flash_w4a8c8_quarot_flex_ssz_example import (
+        finalize_export,
         quantize_mlp,
-        validate_export,
         weight_qparams,
     )
 
@@ -406,7 +369,7 @@ def test_weight_qparams_codes_survive_native_ct_export(
     scope = quantize_mlp(model, helper.tiny_tokenizer(), step=3)
     output = tmp_path / "reference-ct"
     model.save_pretrained(output, save_compressed=True)
-    validate_export(output, scope, repair=True)
+    finalize_export(output, scope)
     payload = {}
     for shard in output.glob("model*.safetensors"):
         payload.update(load_file(shard))
