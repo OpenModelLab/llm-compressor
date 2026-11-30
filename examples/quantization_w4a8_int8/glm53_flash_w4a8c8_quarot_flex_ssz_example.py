@@ -6,18 +6,12 @@ The calibration graph includes single-step MTP and native image embeddings.
 Image messages are an explicit data extension to the raw-token reference.
 """
 
-import argparse
 import copy
-import hashlib
-import importlib
-import importlib.metadata
 import json
-import math
 import os
 import random
 import re
 import stat
-import sys
 import tempfile
 from collections import Counter
 from contextlib import contextmanager
@@ -71,6 +65,21 @@ from llmcompressor.modifiers.transform.quarot.rotation import (
     rotate_axis,
 )
 from llmcompressor.observers.base import Observer
+
+# Edit these values before running this example; no command-line arguments.
+MODEL_ID = "/mnt/share/models/GLM-5.3-Flash-BF16"
+SAVE_DIR = "/mnt/share/models/GLM53-CT-QuaRot-Flex-SSZ-vision256-mtp-v1"
+OFFLOAD_DIR = None  # None uses SAVE_DIR + "-offload".
+CALIBRATION_FILE = "/mnt/share/datasets/glm53_calibration_v1/data/vision_256.jsonl"
+CALIBRATION_FORMAT = "messages"  # "messages" for images; "raw" for text.
+NUM_CALIBRATION_SAMPLES = 256  # None uses the entire file.
+MAX_SEQ_LENGTH = 4096
+STEP = 50
+DEVICE = "npu:0"  # "cpu" or an NPU device such as "npu:0".
+LINEARIZE_AFTER_LOAD = False
+PLAN_ONLY = False
+CALIBRATION_CHECK_ONLY = False
+# MTP follows the source model and is included whenever present.
 
 
 def mtp_count(config):
@@ -679,10 +688,6 @@ class Glm53QuaRotModifier(Modifier):
     _model: object = PrivateAttr(default=None)
     _applied: bool = PrivateAttr(default=False)
 
-    @property
-    def matrices(self):
-        return self._matrices
-
     def on_initialize(self, state, **kwargs):
         model = state.model
         if getattr(model.config, "quarot_config", None) is not None:
@@ -719,7 +724,6 @@ class Glm53QuaRotModifier(Modifier):
             else "absent",
         )
         model.config.quarot_config = metadata
-        started = perf_counter()
         try:
             if getattr(model.config.get_text_config(), "num_nextn_predict_layers", 0):
                 # Restore the original final-norm gain in the rotated basis
@@ -755,7 +759,7 @@ class Glm53QuaRotModifier(Modifier):
                 for norm, original in zip(norms, gains):
                     update_offload_parameter(norm, "weight", torch.ones_like(original))
             operations = (self._plan.embedding, *self._plan.rotations)
-            for index, op in enumerate(operations, 1):
+            for op in operations:
                 ref = parameter_ref(model, op.target)
                 with align_module_device(ref.owner):
                     options = dict(
@@ -776,13 +780,6 @@ class Glm53QuaRotModifier(Modifier):
                     if op.axis == 0 and getattr(ref.owner, "bias", None) is not None:
                         updated = rotate_axis(ref.owner.bias, matrix, **options)
                         update_offload_parameter(ref.owner, "bias", updated)
-                if index % 100 == 0 or index == len(operations):
-                    logger.info(
-                        "GLM53 QuaRot {}/{} ({:.1f}s)",
-                        index,
-                        len(operations),
-                        perf_counter() - started,
-                    )
         except Exception:
             metadata["status"] = "failed"
             raise
@@ -841,42 +838,8 @@ class Glm53FlexSmoothModifier(FlexSmoothModifier):
         for name in item.consumers:
             _multiply_parameter(model, name, scale)
         _multiply_parameter(model, item.source, scale.reciprocal())
-        details = dict(
-            alpha=result.alpha,
-            beta=result.beta,
-            loss=result.loss,
-            fallback=None,
-            tokens_seen=self._seen[item.source],
-            tokens_used=self._used[item.source],
-            loss_chunk_tokens=None,
-            search_execution="full-tensor",
-            alpha_losses=list(result.alpha_losses),
-            beta_losses=list(result.beta_losses),
-        )
-        model.config.flex_smooth_config["results"][item.source] = {
-            key: value
-            for key, value in details.items()
-            if key not in ("alpha_losses", "beta_losses")
-        }
-        model.config.flex_smooth_config["results"][item.source][
-            "nonfinite_candidates"
-        ] = sum(
-            not math.isfinite(value)
-            for value in (
-                *result.alpha_losses,
-                *result.beta_losses,
-            )
-        )
-        self._diagnostics[item.source] = {**details, "scale": scale.detach().cpu()}
         self._processed.add(item.source)
         self._cache.pop(item.source, None)
-        logger.info(
-            "GLM53 FlexSmooth {} alpha={} beta={} tokens={}",
-            item.source,
-            result.alpha,
-            result.beta,
-            details["tokens_used"],
-        )
 
     def on_sequential_epoch_end(self, state, event, modules=None, **kwargs):
         model = state.model
@@ -1283,9 +1246,7 @@ def audit_config(folder, *, repair=False, include_mtp=False):
                 os.unlink(temporary)
     return dict(
         projections=dict(counts),
-        projection_names_sha256=hashlib.sha256(
-            "\n".join(sorted(_aliases(stem)[0] for stem in projections)).encode()
-        ).hexdigest(),
+        projection_names=frozenset(_aliases(stem)[0] for stem in projections),
         hf_and_vllm_targets="passed",
         changed=changed,
         backup=str(backup) if backup else None,
@@ -1342,6 +1303,7 @@ def preprocess(model, processor, loader, *, reference_graph=False):
 
     build_glm53_plans(model)  # complete geometry check before the first mutation
     rotation = Glm53QuaRotModifier()
+    logger.info("Starting QuaRot")
     started = perf_counter()
     oneshot(
         model=model,
@@ -1350,11 +1312,9 @@ def preprocess(model, processor, loader, *, reference_graph=False):
         pipeline="datafree",
         tie_word_embeddings=False,
     )
-    timings = {"quarot_seconds": perf_counter() - started}
-    matrices = {
-        name: matrix.to_dense().cpu() for name, matrix in rotation.matrices.items()
-    }
+    logger.info("Finished QuaRot ({:.1f}s)", perf_counter() - started)
     smoothing = Glm53FlexSmoothModifier()
+    logger.info("Starting FlexSmooth")
     started = perf_counter()
     with calibration_graph(model) if reference_graph else nullcontext():
         oneshot(
@@ -1376,18 +1336,7 @@ def preprocess(model, processor, loader, *, reference_graph=False):
             moe_calibrate_all_experts=not reference_graph,
             tie_word_embeddings=False,
         )
-    timings["flex_smooth_seconds"] = perf_counter() - started
-    return matrices, smoothing.diagnostics, timings
-
-
-def _json_safe(value):
-    if isinstance(value, float) and not math.isfinite(value):
-        return str(value)
-    if isinstance(value, dict):
-        return {key: _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    return value
+    logger.info("Finished FlexSmooth ({:.1f}s)", perf_counter() - started)
 
 
 def quantized_modules(model, groups):
@@ -1454,7 +1403,7 @@ def load_records(path, num_samples, seed):
         )
     if modalities == {False}:
         raise ValueError(
-            "Messages calibration needs images; use --calibration-format raw for text"
+            'Messages calibration needs images; set CALIBRATION_FORMAT="raw" for text'
         )
     return records
 
@@ -1549,30 +1498,6 @@ def prepare_generation_config(config):
     config.validate(strict=True)
 
 
-def environment_report():
-    versions = {}
-    for package in (
-        "llmcompressor",
-        "compressed-tensors",
-        "transformers",
-        "torch",
-        "torch-npu",
-        "torchvision",
-    ):
-        try:
-            versions[package] = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:
-            versions[package] = None
-    return dict(
-        python=sys.version,
-        packages=versions,
-        imported_modules={
-            name: str(importlib.import_module(name).__file__)
-            for name in ("llmcompressor", "compressed_tensors", "transformers", "torch")
-        },
-    )
-
-
 def validate_export(output, scope, *, repair=False, include_mtp=False):
     audit = audit_config(output, repair=repair, include_mtp=include_mtp)
     if (
@@ -1580,7 +1505,7 @@ def validate_export(output, scope, *, repair=False, include_mtp=False):
             audit["projections"].get(name, 0) != count
             for name, count in scope["projection_counts"].items()
         )
-        or audit.get("projection_names_sha256") != scope["projection_names_sha256"]
+        or audit["projection_names"] != scope["projection_names"]
     ):
         raise ValueError("Exported MLP scope differs from the validated source scope")
     return audit
@@ -1592,8 +1517,6 @@ def quantize_mlp(model, processor, step=50, *, include_mtp=False):
 
     from llmcompressor import oneshot
 
-    if step < 1:
-        raise ValueError("step must be positive")
     if any(getattr(m, "quantization_scheme", None) for m in model.modules()):
         raise ValueError("Start from an unquantized floating model")
     config = model.config.get_text_config()
@@ -1625,7 +1548,6 @@ def quantize_mlp(model, processor, step=50, *, include_mtp=False):
             else "dense"
         )
         counts[family] += 1
-    timings = {}
     from llmcompressor.modifiers.quantization import QuantizationModifier
 
     modifiers = {
@@ -1635,10 +1557,9 @@ def quantize_mlp(model, processor, step=50, *, include_mtp=False):
     model.eval()
     for family in ("dense", "routed", "shared"):
         if not counts[family]:
-            timings[family] = 0.0
             continue
         started = perf_counter()
-        print(f"Starting {family}: {counts[family]} projections", flush=True)
+        logger.info("Starting {}: {} projections", family, counts[family])
         oneshot(
             model=model,
             processor=processor,
@@ -1646,322 +1567,86 @@ def quantize_mlp(model, processor, step=50, *, include_mtp=False):
             pipeline="datafree",
             tie_word_embeddings=False,
         )
-        timings[family] = perf_counter() - started
-        print(f"Finished {family}: {timings[family]:.1f}s", flush=True)
+        logger.info("Finished {} ({:.1f}s)", family, perf_counter() - started)
     return dict(
         projection_counts=counts,
-        quantization_seconds=timings,
-        projection_names_sha256=hashlib.sha256(
-            "\n".join(sorted(expected)).encode()
-        ).hexdigest(),
+        projection_names=frozenset(expected),
     )
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--save-dir", type=Path)
-    parser.add_argument("--offload-dir", type=Path)
-    parser.add_argument("--calibration-file", type=Path)
-    parser.add_argument(
-        "--calibration-format",
-        choices=("raw", "messages"),
-        default="raw",
-        help="raw strings, or image-bearing messages through AutoProcessor",
-    )
-    parser.add_argument("--num-calibration-samples", type=int)
-    parser.add_argument("--max-seq-length", type=int, default=4096)
-    parser.add_argument("--step", type=int, default=50)
-    parser.add_argument("--device", choices=("cpu", "npu:0"), default="npu:0")
-    parser.add_argument("--linearize-after-load", action="store_true")
-    parser.add_argument("--disable-mtp", action="store_true")
-    parser.add_argument("--plan-only", action="store_true")
-    parser.add_argument(
-        "--calibration-check-only",
-        action="store_true",
-        help="Validate processor inputs and lengths, without loading model weights",
-    )
-    args = parser.parse_args()
-    if int(os.environ.get("WORLD_SIZE", "1")) != 1:
-        parser.error("This example is single-process")
-    if (
-        args.step < 1
-        or args.max_seq_length < 1
-        or (
-            args.num_calibration_samples is not None
-            and args.num_calibration_samples < 1
-        )
-    ):
-        parser.error("step, length and sample limit must be positive")
-    source = args.model.resolve()
-    config = json.loads((source / "config.json").read_text(encoding="utf-8"))
-    text_config = config.get("text_config", config)
-    for owner in (config, text_config):
-        if any(
-            owner.get(key) is not None
-            for key in (
-                "quantization_config",
-                "quarot_config",
-                "flex_smooth_config",
-            )
-        ):
-            parser.error("Start from original, unquantized and untransformed BF16")
-    mtp = text_config.get("num_nextn_predict_layers", 0) or 0
-    if mtp not in (0, 1):
-        parser.error("Only a single next-token predictor is supported")
-    if mtp and args.disable_mtp:
-        parser.error("The complete recipe includes MTP; omit --disable-mtp")
+    from transformers import AutoProcessor, GenerationConfig, set_seed
 
-    expected_mlp_projections(config, include_mtp=True)
-    if args.plan_only:
+    source = Path(MODEL_ID).resolve()
+    output = Path(SAVE_DIR).resolve()
+    offload = Path(OFFLOAD_DIR or str(output) + "-offload").resolve()
+    calibration_file = Path(CALIBRATION_FILE)
+    if PLAN_ONLY:
+        config = json.loads((source / "config.json").read_text(encoding="utf-8"))
+        text = config.get("text_config", config)
         print(
             json.dumps(
-                dict(
-                    stages=[
-                        "offline_quarot",
-                        "flex_smooth_quant:norm-linear:auto-alpha-beta",
-                        "dense:minmax:W8A8",
-                        "routed:ssz:W4A8",
-                        "shared:minmax:W8A8",
-                    ],
-                    rotation_seed=1234,
-                    rotation_precision="float32",
-                    block_size=None,
-                    online=False,
-                    down_proj_online_layers=[],
-                    config_groups=strict_groups(
-                        text_config["num_hidden_layers"] + mtp, args.step
-                    ),
-                    calibration_protocol=(
-                        "image messages -> processor chat template"
-                        if args.calibration_format == "messages"
-                        else "raw strings -> tokenizer; no chat template"
-                    ),
-                    full_reference_recipe=False,
-                    alignment_scope="backbone and single-step MTP",
-                    numeric_contract=(
-                        "reference data-free weight kernels; "
-                        "full-tensor Flex; dense rotations"
-                    ),
-                    mtp="single-step" if mtp else "absent",
+                strict_groups(
+                    text["num_hidden_layers"]
+                    + (text.get("num_nextn_predict_layers", 0) or 0),
+                    STEP,
                 ),
                 indent=2,
             )
         )
         return
-    if not args.save_dir or not args.calibration_file:
-        parser.error("--save-dir and --calibration-file are required")
-    if args.calibration_format == "messages":
-        records = load_records(
-            args.calibration_file, args.num_calibration_samples or 2**63 - 1, 42
-        )
-    else:
-        records = read_raw_calibration(
-            args.calibration_file, args.num_calibration_samples
-        )
-    if (
-        args.num_calibration_samples is not None
-        and len(records) != args.num_calibration_samples
-    ):
-        parser.error(
-            "Calibration file has fewer records than --num-calibration-samples"
-        )
-    output = args.save_dir.resolve()
-    offload = (args.offload_dir or output.with_name(output.name + "-offload")).resolve()
-    folders = (source, output, offload)
-    for index, left in enumerate(folders):
-        for right in folders[index + 1 :]:
-            if left.is_relative_to(right) or right.is_relative_to(left):
-                parser.error("Keep source/output/offload directories separate")
-    for folder in (output, offload):
-        if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
-            parser.error(f"Use a fresh empty output/offload directory: {folder}")
-
-    import torch
-    from safetensors.torch import save_file
-    from transformers import AutoProcessor, GenerationConfig, set_seed
-
-    if args.device.startswith("npu"):
+    if DEVICE.startswith("npu"):
         import torch_npu  # noqa: F401
 
-        torch.npu.set_device(args.device)
-    elif torch.accelerator.is_available():
-        parser.error(
-            "CPU mode requires accelerators hidden; avoid implicit device selection"
-        )
-
+        torch.npu.set_device(DEVICE)
+    if CALIBRATION_FORMAT == "messages":
+        records = load_records(calibration_file, NUM_CALIBRATION_SAMPLES, 42)
+    else:
+        records = read_raw_calibration(calibration_file, NUM_CALIBRATION_SAMPLES)
     if (source / "generation_config.json").exists():
         prepare_generation_config(GenerationConfig.from_pretrained(source))
     set_seed(42)
     processor = AutoProcessor.from_pretrained(source)
     tokenizer = getattr(processor, "tokenizer", processor)
-    if args.calibration_format == "messages":
-        loader = make_dataloader(records, processor, args.max_seq_length)
+    if CALIBRATION_FORMAT == "messages":
+        loader = make_dataloader(records, processor, MAX_SEQ_LENGTH)
     else:
-        loader = raw_dataloader(records, tokenizer, args.max_seq_length)
-    # Validate all input lengths/tokenization before modifying model weights.
-    token_hash = hashlib.sha256()
-    inputs_hash = hashlib.sha256()
-    token_count = 0
-    lengths = []
-    for batch in loader:
-        token_count += batch["input_ids"].numel()
-        lengths.append(batch["input_ids"].shape[-1])
-        for key in ("input_ids", "attention_mask"):
-            token_hash.update(key.encode())
-            token_hash.update(batch[key].contiguous().numpy().tobytes())
-        for key, tensor in sorted(batch.items()):
-            inputs_hash.update(f"{key}:{tensor.dtype}:{tuple(tensor.shape)}".encode())
-            inputs_hash.update(tensor.contiguous().view(torch.uint8).numpy().tobytes())
-    calibration = dict(
-        file=str(args.calibration_file.resolve()),
-        sha256=hashlib.sha256(args.calibration_file.read_bytes()).hexdigest(),
-        samples=len(records),
-        format=args.calibration_format,
-        image_samples=sum(record[1] for record in records)
-        if args.calibration_format == "messages"
-        else 0,
-        selected_lines=[record[2] for record in records]
-        if args.calibration_format == "messages"
-        else None,
-        total_input_tokens=token_count,
-        min_input_tokens=min(lengths),
-        max_input_tokens=max(lengths),
-        max_seq_length=args.max_seq_length,
-        input_ids_and_mask_sha256=token_hash.hexdigest(),
-        all_model_inputs_sha256=inputs_hash.hexdigest(),
-        protocol="image messages; processor chat template; seed-42 shuffle"
-        if args.calibration_format == "messages"
-        else "raw strings; tokenizer; original order; no template",
-        raw_texts_sha256=hashlib.sha256(
-            json.dumps(records, ensure_ascii=False).encode()
-        ).hexdigest()
-        if args.calibration_format == "raw"
-        else None,
-    )
-    if args.calibration_check_only:
-        print(
-            json.dumps(
-                dict(calibration_check="passed", calibration=calibration), indent=2
-            )
-        )
+        loader = raw_dataloader(records, tokenizer, MAX_SEQ_LENGTH)
+    # Check actual input lengths and image tensors before modifying weights.
+    for _ in loader:
+        pass
+    if CALIBRATION_CHECK_ONLY:
+        print(json.dumps(dict(calibration_check="passed", samples=len(records))))
         return
     offload.mkdir(parents=True, exist_ok=True)
+    logger.info("Loading source model")
     started = perf_counter()
     model = load_recipe_model(
         source,
         torch.bfloat16,
-        linearize_after_load=args.linearize_after_load,
+        linearize_after_load=LINEARIZE_AFTER_LOAD,
         offload_folder=str(offload),
-        device_map={"": "cpu"} if args.device == "cpu" else "auto_offload",
+        device_map={"": "cpu"} if DEVICE == "cpu" else "auto_offload",
     )
-    load_seconds = perf_counter() - started
+    logger.info("Loaded source model ({:.1f}s)", perf_counter() - started)
     prepare_generation_config(model.generation_config)
     model.eval()
     model.config.get_text_config().use_cache = False
-    matrices, diagnostics, timings = preprocess(
-        model, processor, loader, reference_graph=True
-    )
-    result = quantize_mlp(model, processor, args.step, include_mtp=True)
+    preprocess(model, processor, loader, reference_graph=True)
+    result = quantize_mlp(model, processor, STEP, include_mtp=True)
+    logger.info("Saving quantized model")
     started = perf_counter()
     model.save_pretrained(output, save_compressed=True, max_shard_size="4GB")
     exported_config = json.loads((output / "config.json").read_text(encoding="utf-8"))
     exported_config["architectures"] = ["Glm5NextForConditionalGeneration"]
-    if mtp:
+    if mtp_count(model.config.get_text_config()):
         exported_config["quantization_config"]["is_rot_used"] = True
     (output / "config.json").write_text(
         json.dumps(exported_config, indent=2) + "\n", encoding="utf-8"
     )
-    audit = validate_export(output, result, repair=True, include_mtp=True)
+    validate_export(output, result, repair=True, include_mtp=True)
     processor.save_pretrained(output)
-    # These are reproducibility assets, not additional checkpoint model keys.
-    # Backbone transforms are fully folded into ordinary weights and norm gains.
-    save_file(matrices, output / "glm53_rotation.safetensors")
-    scales = {name: details["scale"] for name, details in diagnostics.items()}
-    save_file(scales, output / "glm53_flex_scales.safetensors")
-    report = dict(
-        completion_status="complete",
-        full_reference_recipe=False,
-        reference_algorithm_contract=args.calibration_format == "raw",
-        export_and_serving_differences=[
-            "compressed-tensors",
-            "runtime dynamic INT8 cache",
-        ],
-        algorithm_chain_complete=True,
-        alignment_scope="GLM53 backbone and single-step MTP",
-        calibration_graph=(
-            "fixed-index FP32 sparse attention; simplified KDA; "
-            "routed-only MoE; single-step MTP"
-        )
-        if args.calibration_format == "raw"
-        else (
-            "native image encoder and placeholder insertion; fixed-index sparse "
-            "attention; simplified KDA; routed-only MoE; single-step MTP"
-        ),
-        algorithm="offline QuaRot -> FlexSmooth -> MinMax/SSZ/MinMax",
-        numeric_contract=dict(
-            weight_qparams="strict symmetric endpoints and storage-dtype fitting",
-            minmax_int8_denominator=127,
-            ssz="source dtype and convergence, not FP32 replacement",
-            flex_search="full-tensor native source-equivalent proxy",
-            calibration_propagation="captured outputs before smoothing writeback",
-            rotation="seeded Hadamard; dense FP32 application",
-            mlp_calibration="unclipped FP32 SiLU/product/down; output in input dtype",
-        ),
-        calibration_precision_equivalence_verified=False,
-        calibration_precision_boundary=(
-            "Explicit FP32 down-weight promotion is an example-local compatibility "
-            "choice. The reference Python caller passes FP32 activation to a BF16 "
-            "Linear without autocast; CPU rejects this mixed dtype. NPU execution "
-            "equivalence has not been established."
-        ),
-        mtp="single-step" if mtp else "absent",
-        source_mtp_layers=mtp,
-        runtime_cache="dynamic-int8",
-        rotation=dict(seed=1234, precision="float32", online=False, block_size=None),
-        flex_smooth=dict(
-            subgraphs=["norm-linear"],
-            max_tokens=None,
-            loss_chunk_tokens=None,
-            propagate_error=False,
-            results={
-                name: {k: v for k, v in detail.items() if k != "scale"}
-                for name, detail in diagnostics.items()
-            },
-        ),
-        calibration=calibration,
-        source_model=str(source),
-        source_files_sha256={
-            name: hashlib.sha256((source / name).read_bytes()).hexdigest()
-            for name in (
-                "config.json",
-                "generation_config.json",
-                "model.safetensors.index.json",
-            )
-            if (source / name).exists()
-        },
-        source_weight_shards_content_hashed=False,
-        environment=environment_report(),
-        load_path="linearize-after-load"
-        if args.linearize_after_load
-        else "load-context",
-        load_seconds=load_seconds,
-        save_and_audit_seconds=perf_counter() - started,
-        export_audit=audit,
-        **timings,
-        **result,
-        script_sha256={
-            name: hashlib.sha256(
-                Path(__file__).with_name(name).read_bytes()
-            ).hexdigest()
-            for name in (Path(__file__).name,)
-        },
-    )
-    pending = output / "calibration_report.json.tmp"
-    pending.write_text(
-        json.dumps(_json_safe(report), indent=2, allow_nan=False), encoding="utf-8"
-    )
-    pending.replace(output / "calibration_report.json")
+    logger.info("Saved and validated {} ({:.1f}s)", output, perf_counter() - started)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,6 @@
 
 import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -99,7 +98,9 @@ def test_rotated_text_and_image_logits_and_float_reload(tmp_path, example_module
             )
 
 
-def test_real_quarot_flex_ssz_lifecycles_and_ct_export(tmp_path, example_modules):
+def test_real_quarot_flex_ssz_lifecycles_and_ct_export(
+    tmp_path, example_modules, monkeypatch
+):
     preprocessing, example = example_modules
     from glm53_flash_w4a8c8_quarot_flex_ssz_example import quantize_mlp, validate_export
 
@@ -107,19 +108,21 @@ def test_real_quarot_flex_ssz_lifecycles_and_ct_export(tmp_path, example_modules
     batch = next(iter(helper.tiny_batches()))
     with torch.no_grad():
         reference = model(**batch).logits.clone()
-    matrices, diagnostics, _ = example.preprocess(
-        model, helper.tiny_tokenizer(), helper.tiny_batches()
-    )
-    assert set(matrices) == {"rot", "rot_b_proj", "rot_uv", "rot_kv_b_proj"}
-    assert len(diagnostics) == 3  # KDA input, DSA input, DSA q_a norm
+    searches = []
+    native_search = example.search_alpha_beta
+
+    def record_search(activation, weight):
+        result = native_search(activation, weight)
+        searches.append((activation.shape[0], result))
+        return result
+
+    monkeypatch.setattr(example, "search_alpha_beta", record_search)
+    example.preprocess(model, helper.tiny_tokenizer(), helper.tiny_batches())
+    assert len(searches) == 3  # KDA input, DSA input, DSA q_a norm
+    assert all(tokens == 8 for tokens, _ in searches)
     assert all(
-        details["search_execution"] == "full-tensor" for details in diagnostics.values()
-    )
-    assert all(details["loss_chunk_tokens"] is None for details in diagnostics.values())
-    assert all(details["tokens_used"] == 8 for details in diagnostics.values())
-    assert all(
-        len(details["alpha_losses"]) == len(details["beta_losses"]) == 21
-        for details in diagnostics.values()
+        len(result.alpha_losses) == len(result.beta_losses) == 21
+        for _, result in searches
     )
     assert model.config.flex_smooth_config["status"] == "applied"
     assert not any(module._forward_pre_hooks for module in model.modules())
@@ -208,7 +211,7 @@ def test_raw_calibration_preserves_order_and_rejects_messages(
     "calibration_format,with_mtp",
     [("raw", False), ("messages", False), ("raw", True), ("messages", True)],
 )
-def test_actual_cli_writes_five_stage_manifest(
+def test_example_exports_quantized_model(
     tmp_path, example_modules, monkeypatch, calibration_format, with_mtp
 ):
     from tokenizers import Tokenizer
@@ -284,46 +287,27 @@ def test_actual_cli_writes_five_stage_manifest(
 
         processor = ImageProcessor()
     monkeypatch.setattr(AutoProcessor, "from_pretrained", lambda *a, **kw: processor)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "example",
-            "--model",
-            str(source),
-            "--save-dir",
-            str(output),
-            "--calibration-file",
-            str(calibration),
-            "--calibration-format",
-            calibration_format,
-            "--device",
-            "cpu",
-            "--step",
-            "3",
-            "--linearize-after-load",
-        ],
-    )
+    for name, value in dict(
+        MODEL_ID=str(source),
+        SAVE_DIR=str(output),
+        OFFLOAD_DIR=None,
+        CALIBRATION_FILE=str(calibration),
+        CALIBRATION_FORMAT=calibration_format,
+        NUM_CALIBRATION_SAMPLES=1,
+        DEVICE="cpu",
+        STEP=3,
+        LINEARIZE_AFTER_LOAD=True,
+    ).items():
+        monkeypatch.setattr(example, name, value)
     example.main()
-    report = json.loads((output / "calibration_report.json").read_text())
-    assert report["completion_status"] == "complete"
-    assert set(report["script_sha256"]) == {
-        "glm53_flash_w4a8c8_quarot_flex_ssz_example.py",
-    }
-    assert report["algorithm_chain_complete"] is True
-    assert report["full_reference_recipe"] is False
-    assert report["mtp"] == ("single-step" if with_mtp else "absent")
-    assert report["numeric_contract"]["minmax_int8_denominator"] == 127
-    assert report["calibration"]["samples"] == 1
-    assert report["calibration"]["image_samples"] == int(
-        calibration_format == "messages"
-    )
-    assert report["calibration"]["format"] == calibration_format
-    assert report["calibration"]["total_input_tokens"] == (
-        8 if calibration_format == "messages" else 4
-    )
-    assert len(report["calibration"]["all_model_inputs_sha256"]) == 64
-    assert len(report["flex_smooth"]["results"]) == (5 if with_mtp else 3)
+    assert not (output / "calibration_report.json").exists()
+    assert not (output / "glm53_rotation.safetensors").exists()
+    assert not (output / "glm53_flex_scales.safetensors").exists()
+    config = json.loads((output / "config.json").read_text())
+    assert config["quarot_config"]["status"] == "applied"
+    assert config["flex_smooth_config"]["status"] == "applied"
+    assert not config["flex_smooth_config"]["results"]
+    assert config["architectures"] == ["Glm5NextForConditionalGeneration"]
     if with_mtp:
         payload = {}
         for shard in output.glob("model*.safetensors"):
@@ -346,22 +330,13 @@ def test_actual_cli_writes_five_stage_manifest(
         assert json.loads((output / "config.json").read_text())["architectures"] == [
             "Glm5NextForConditionalGeneration"
         ]
-    assert report["projection_counts"] == dict(
+    assert example.audit_config(output, include_mtp=True)["projections"] == dict(
         dense=3, routed=12 if with_mtp else 6, shared=6 if with_mtp else 3
     )
     assert GenerationConfig.from_pretrained(output).do_sample is True
     assert (
         json.loads((source / "generation_config.json").read_text())["do_sample"]
         is False
-    )
-    assert set(load_file(output / "glm53_rotation.safetensors")) == {
-        "rot",
-        "rot_b_proj",
-        "rot_uv",
-        "rot_kv_b_proj",
-    }
-    assert len(load_file(output / "glm53_flex_scales.safetensors")) == (
-        5 if with_mtp else 3
     )
 
 
@@ -384,27 +359,22 @@ def test_calibration_precheck_does_not_load_model_weights(
         raise AssertionError("Precheck must not load model weights")
 
     monkeypatch.setattr(loader_module, "load_recipe_model", forbidden_load)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "example",
-            "--model",
-            str(tmp_path / "source"),
-            "--save-dir",
-            str(output),
-            "--calibration-file",
-            str(calibration),
-            "--device",
-            "cpu",
-            "--calibration-check-only",
-        ],
-    )
+    for name, value in dict(
+        MODEL_ID=str(tmp_path / "source"),
+        SAVE_DIR=str(output),
+        OFFLOAD_DIR=None,
+        CALIBRATION_FILE=str(calibration),
+        CALIBRATION_FORMAT="raw",
+        NUM_CALIBRATION_SAMPLES=1,
+        DEVICE="cpu",
+        CALIBRATION_CHECK_ONLY=True,
+    ).items():
+        monkeypatch.setattr(example, name, value)
     capsys.readouterr()
     example.main()
     report = json.loads(capsys.readouterr().out)
     assert report["calibration_check"] == "passed"
-    assert report["calibration"]["samples"] == 1
+    assert report["samples"] == 1
     assert not output.exists()
     assert not output.with_name(output.name + "-offload").exists()
 

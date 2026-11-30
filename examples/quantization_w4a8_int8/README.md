@@ -12,21 +12,24 @@ CT export auditing. It does not depend on sibling GLM helper files.
 See [the full recipe guide](README_quarot_flex_ssz.md) for calibration contracts,
 raw-text comparisons, MTP handling and verification boundaries.
 
+Edit the variables at the top of the example: `MODEL_ID`, `SAVE_DIR`,
+`OFFLOAD_DIR`, `CALIBRATION_FILE`, `CALIBRATION_FORMAT`,
+`NUM_CALIBRATION_SAMPLES`, `MAX_SEQ_LENGTH`, `STEP` and `DEVICE`.
+The defaults use 256 image-message samples, sequence length 4096, 50 SSZ steps
+and `npu:0`. `OFFLOAD_DIR=None` uses `SAVE_DIR + "-offload"`.
+
 ```bash
 ASCEND_RT_VISIBLE_DEVICES=10 python \
-  examples/quantization_w4a8_int8/glm53_flash_w4a8c8_quarot_flex_ssz_example.py \
-  --model /mnt/share/w30015592/models/GLM-5.3-Flash-BF16 \
-  --save-dir /mnt/share/w30015592/models/GLM53-CT-QuaRot-Flex-SSZ-vision256-mtp-v1 \
-  --offload-dir /mnt/share/w30015592/models/GLM53-CT-QuaRot-Flex-SSZ-vision256-mtp-v1-offload \
-  --calibration-file /mnt/share/w30015592/datasets/glm53_calibration_v1/data/vision_256.jsonl \
-  --calibration-format messages --num-calibration-samples 256 \
-  --max-seq-length 4096 --step 50 --device npu:0
+  examples/quantization_w4a8_int8/glm53_flash_w4a8c8_quarot_flex_ssz_example.py
 ```
 
-Run the same command with `--calibration-check-only` first to validate processor
-inputs, image tensors and lengths without loading model weights. Each run needs
-fresh output/offload directories and the original unquantized, untransformed
-BF16 source. Do not use `--disable-mtp` when the source has an MTP predictor.
+No command-line arguments are required. Set `CALIBRATION_CHECK_ONLY=True` to
+validate processor inputs, image tensors and lengths without loading model
+weights; set it back to `False` for quantization. `PLAN_ONLY=True` prints the
+quantization groups. `LINEARIZE_AFTER_LOAD` selects the optional loading path.
+Use distinct source/output/offload directories and a fresh output directory;
+the example no longer validates these configuration values. Start from the
+original unquantized, untransformed BF16 source. MTP is included when present.
 
 The model uses MLP-only weight quantization. Attention, KDA, indexer, router,
 vision, mHC and heads remain floating; required offline rotations and smoothing
