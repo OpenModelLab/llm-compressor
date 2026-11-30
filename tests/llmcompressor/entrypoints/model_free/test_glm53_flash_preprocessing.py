@@ -25,7 +25,7 @@ def tiny_glm(tmp_path, *, with_mtp=False):
 
     from llmcompressor.modeling.moe.linearize import linearize_moe
 
-    path = Path(__file__).with_name("test_glm53_flash_gptq_example.py")
+    path = Path(__file__).with_name("test_glm53_flash_helpers.py")
     spec = importlib.util.spec_from_file_location("glm_preprocess_fixtures", path)
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
@@ -101,7 +101,7 @@ def test_rotated_text_and_image_logits_and_float_reload(tmp_path, example_module
 
 def test_real_quarot_flex_ssz_lifecycles_and_ct_export(tmp_path, example_modules):
     preprocessing, example = example_modules
-    from glm53_flash_w4a8c8_ssz_example import quantize_mlp, validate_export
+    from glm53_flash_w4a8c8_quarot_flex_ssz_example import quantize_mlp, validate_export
 
     model, helper = tiny_glm(tmp_path)
     batch = next(iter(helper.tiny_batches()))
@@ -303,6 +303,13 @@ def test_actual_cli_writes_five_stage_manifest(
     example.main()
     report = json.loads((output / "calibration_report.json").read_text())
     assert report["completion_status"] == "complete"
+    assert set(report["script_sha256"]) == {
+        "glm53_flash_w4a8c8_quarot_flex_ssz_example.py",
+        "glm53_flash_preprocessing.py",
+        "glm53_flash_calibration.py",
+        "glm53_flash_quantization.py",
+        "glm53_flash_ct_config.py",
+    }
     assert report["algorithm_chain_complete"] is True
     assert report["full_reference_recipe"] is False
     assert report["mtp"] == ("single-step" if with_mtp else "absent")
@@ -389,7 +396,7 @@ def test_streamed_search_keeps_global_statistics_and_native_grid(example_modules
 def test_calibration_precheck_does_not_load_model_weights(
     tmp_path, example_modules, monkeypatch, capsys
 ):
-    import glm53_flash_w4a8c8_gptq_example as loader_module
+    import glm53_flash_calibration as loader_module
     from transformers import AutoProcessor
 
     _, example = example_modules
@@ -404,7 +411,7 @@ def test_calibration_precheck_does_not_load_model_weights(
     def forbidden_load(*args, **kwargs):
         raise AssertionError("Precheck must not load model weights")
 
-    monkeypatch.setattr(loader_module, "load_model", forbidden_load)
+    monkeypatch.setattr(loader_module, "load_recipe_model", forbidden_load)
     monkeypatch.setattr(
         sys,
         "argv",
@@ -436,7 +443,7 @@ def test_weight_qparams_codes_survive_native_ct_export(
 ):
     from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
     from glm53_flash_quantization import weight_qparams
-    from glm53_flash_w4a8c8_ssz_example import quantize_mlp, validate_export
+    from glm53_flash_w4a8c8_quarot_flex_ssz_example import quantize_mlp, validate_export
 
     _, example = example_modules
     model, helper = tiny_glm(tmp_path)
