@@ -43,7 +43,7 @@ def example_modules(monkeypatch):
     return preprocessing, example
 
 
-def tiny_glm(tmp_path, *, with_mtp=False):
+def tiny_glm(tmp_path, *, with_mtp=False, all_sparse=False):
     from transformers import Glm5NextForConditionalGeneration
 
     from llmcompressor.modeling.moe.linearize import linearize_moe
@@ -58,6 +58,10 @@ def tiny_glm(tmp_path, *, with_mtp=False):
     config.text_config.index_topk = 16
     config.text_config.index_kpool_compress = True
     config.text_config.num_nextn_predict_layers = int(with_mtp)
+    if all_sparse:
+        config.text_config.mlp_layer_types = [
+            "sparse"
+        ] * config.text_config.num_hidden_layers
     if with_mtp:
         from llmcompressor.modeling.glm5_next.model import Glm53RecipeModel
 
@@ -164,10 +168,10 @@ def test_real_quarot_flex_ssz_lifecycles_and_ct_export(
     run_example(
         model,
         helper.tiny_tokenizer(),
-        phases=("dense", "routed", "shared"),
+        phases=("quantization",),
         output=output,
     )
-    from llmcompressor.transformers.compression.glm53 import audit_config
+    from llmcompressor.modeling.glm5_next.export import audit_config
 
     audit = audit_config(output)
     assert audit["projections"] == dict(dense=3, routed=6, shared=3)
@@ -185,7 +189,7 @@ def test_real_quarot_flex_ssz_lifecycles_and_ct_export(
 def test_framework_recipe_runs_image_mtp_and_saves_serving_metadata(tmp_path):
     from transformers import GenerationConfig
 
-    from llmcompressor.transformers.compression.glm53 import audit_config
+    from llmcompressor.modeling.glm5_next.export import audit_config
 
     model, helper = tiny_glm(tmp_path, with_mtp=True)
     model.generation_config.do_sample = False
@@ -401,7 +405,7 @@ def test_example_exports_quantized_model(
         assert payload["rot.weight"].shape == (32, 32)
         config = json.loads((output / "config.json").read_text())
         assert config["quantization_config"]["is_rot_used"] is True
-        from llmcompressor.transformers.compression.glm53 import _matches
+        from llmcompressor.modeling.glm5_next.export import _matches
 
         assert _matches(
             "model.layers.2.mlp.experts.0.up_proj",
@@ -410,7 +414,7 @@ def test_example_exports_quantized_model(
         assert json.loads((output / "config.json").read_text())["architectures"] == [
             "Glm5NextForConditionalGeneration"
         ]
-    from llmcompressor.transformers.compression.glm53 import audit_config
+    from llmcompressor.modeling.glm5_next.export import audit_config
 
     assert audit_config(output)["projections"] == dict(
         dense=3, routed=12 if with_mtp else 6, shared=6 if with_mtp else 3
@@ -452,7 +456,7 @@ def test_weight_qparams_codes_survive_native_ct_export(
     run_example(
         model,
         helper.tiny_tokenizer(),
-        phases=("dense", "routed", "shared"),
+        phases=("quantization",),
         output=output,
     )
     payload = {}
@@ -468,3 +472,74 @@ def test_weight_qparams_codes_survive_native_ct_export(
         else:
             actual = payload[f"{name}.weight"]
         torch.testing.assert_close(actual, codes, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "dtype,with_mtp,all_sparse",
+    [
+        (torch.float32, False, False),
+        (torch.bfloat16, False, False),
+        (torch.float32, True, False),
+        (torch.bfloat16, True, False),
+        (torch.bfloat16, True, True),
+    ],
+)
+def test_combined_quantization_matches_separate_calls(
+    tmp_path, dtype, with_mtp, all_sparse
+):
+    from copy import deepcopy
+
+    from llmcompressor import oneshot
+    from llmcompressor.modeling.glm5_next.export import finalize_export
+    from llmcompressor.modifiers.quantization import QuantizationModifier
+
+    model, helper = tiny_glm(
+        tmp_path / "combined-source", with_mtp=with_mtp, all_sparse=all_sparse
+    )
+    model.to(dtype)
+    processor = helper.tiny_tokenizer()
+    scope = run_example(
+        model, processor, helper.tiny_batches(), phases=("quarot", "flex_smooth")
+    )
+    reference, _ = tiny_glm(
+        tmp_path / "separate-source", with_mtp=with_mtp, all_sparse=all_sparse
+    )
+    reference.to(dtype)
+    if hasattr(model, "rot"):
+        reference.rot = torch.nn.Linear(
+            model.rot.in_features, model.rot.out_features, bias=False, dtype=dtype
+        )
+    reference.load_state_dict(model.state_dict())
+    reference.generation_config = deepcopy(model.generation_config)
+    reference.config.quarot_config = deepcopy(model.config.quarot_config)
+    reference.config.flex_smooth_config = deepcopy(model.config.flex_smooth_config)
+
+    # Reference: the previous three independent weight-quantization lifecycles.
+    for family in ("dense", "routed", "shared"):
+        if scope["projection_counts"][family]:
+            oneshot(
+                model=reference,
+                processor=processor,
+                recipe=QuantizationModifier(
+                    config_groups={family: deepcopy(scope["config_groups"][family])}
+                ),
+                pipeline="datafree",
+                tie_word_embeddings=False,
+            )
+    reference_output = tmp_path / "separate"
+    reference.save_pretrained(reference_output, save_compressed=True)
+    finalize_export(reference_output, scope)
+
+    combined_output = tmp_path / "combined"
+    run_example(model, processor, phases=("quantization",), output=combined_output)
+    separate, combined = {}, {}
+    for folder, payload in ((reference_output, separate), (combined_output, combined)):
+        for shard in folder.glob("model*.safetensors"):
+            payload.update(load_file(shard))
+    assert separate.keys() == combined.keys()
+    for name, expected in separate.items():
+        assert expected.dtype == combined[name].dtype, name
+        torch.testing.assert_close(combined[name], expected, rtol=0, atol=0, msg=name)
+    before = json.loads((reference_output / "config.json").read_text())
+    after = json.loads((combined_output / "config.json").read_text())
+    assert after["quantization_config"] == before["quantization_config"]

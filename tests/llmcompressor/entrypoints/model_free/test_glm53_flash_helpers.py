@@ -88,7 +88,7 @@ def test_missing_expert_projection_fails_before_quantization(tmp_path):
     model = tiny_model(tmp_path)
     del model.model.language_model.layers[1].mlp.experts[1].up_proj
     with pytest.raises(ValueError, match="Incomplete MLP scope"):
-        run_example(model, tiny_tokenizer(), phases=("dense", "routed", "shared"))
+        run_example(model, tiny_tokenizer(), phases=("quantization",))
     assert all(
         getattr(module, "quantization_scheme", None) is None
         for module in model.modules()
@@ -232,17 +232,12 @@ def run_example(model, processor, loader=None, *, phases=None, step=3, output=No
             elif isinstance(modifier, example.Glm53FlexSmoothModifier):
                 stage = "flex_smooth"
             else:
-                stage = next(iter(modifier.config_groups))
+                stage = "quantization"
             if phases is None or stage in phases:
                 result = native_oneshot(**kwargs)
             else:
                 result = model
-            if output is None and (
-                not phases
-                or stage == "dense"
-                and "dense" not in phases
-                or stage == "shared"
-            ):
+            if output is None and (phases == () or stage == "quantization"):
                 raise StopAfterStages
             return result
 

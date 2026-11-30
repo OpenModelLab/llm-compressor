@@ -1,4 +1,4 @@
-"""GLM53 CT export metadata and saved projection validation."""
+"""GLM5Next CT export compatibility and quantization scope validation."""
 
 import json
 import re

@@ -2,19 +2,19 @@
 
 完整入口：`glm53_flash_w4a8c8_quarot_flex_ssz_example.py`。example 仅配置路径、加载模型和校准数据、声明 recipe、调用量化、保存。模型校准图、MTP、拓扑适配和严格 observer 已接入框架，复用已有 oneshot、Hadamard、FlexSmooth 搜索、observer 生命周期和 CT 保存，不依赖其他量化框架。模块位置见 [README](README.md)。
 
-五阶段顺序固定：
+执行顺序为 QuaRot → FlexSmooth → 三组权重量化，共三次原生 oneshot：
 
 1. 离线 QuaRot，seed=1234，FP32 构造和 dense 应用；无在线 down_proj 旋转。
 2. norm-linear FlexSmooth，alpha/beta 各 21 个候选，完整激活张量搜索。
-3. dense MLP：W8A8 MinMax，权重 per-channel，动态 per-token INT8 激活。
-4. routed experts：W4A8 SSZ，step 默认 50，权重 per-channel，CT pack-quantized。
-5. shared experts：W8A8 MinMax。
+3. 单个 QuantizationModifier 声明三组：dense MLP 为 W8A8 MinMax；routed experts 为 W4A8 SSZ（step 默认 50，CT pack-quantized）；shared experts 为 W8A8 MinMax。三组均为 per-channel 对称权重、per-token 动态 INT8 激活。
+
+三组静态权重量化分别从各层权重求 scale，没有前向激活校准或跨组参数更新，可以共用一次 datafree 生命周期。QuaRot、FlexSmooth 仍先后独立执行，避免量化 observer 提前干预平滑统计。合并改变的是调用次数，保留三组量化范围、位宽、严格 observer 和存储格式。
 
 严格 observer 为 `glm53_strict_minmax`、`glm53_strict_ssz`。INT8 对称端点使用 /127；SSZ 的乘积与最小二乘归约保留权重存储 dtype，重建后以 FP32 评估误差，不擅自改成全 FP32 搜索。保留零行的正 scale，拒绝非有限输入。
 
 FlexSmooth 的逐层统计使用 `propagate_error=False`：保留采集时的层输出给下一层，
 平滑写回后不重放该层更新统计轨迹，避免 BF16 舍入
-导致后续层统计与预定流程不同；这不关闭平滑，也不改变五阶段顺序。
+导致后续层统计与预定流程不同；这不关闭平滑，也不改变预处理先于权重量化的顺序。
 
 量化范围为 backbone 与单层 MTP 的 MLP，attention、router、indexer、视觉主体、mHC、eh_proj 不量化。为保持 hidden basis 一致，视觉 merger 最后投影、router、mHC、attention 的相关浮点权重仍参与必要旋转与补偿。所有 norm 消费者必须共同处理，裸 Parameter 不改成 Linear 键名。
 
@@ -56,15 +56,17 @@ messages JSONL，图片路径相对 JSONL 所在目录。由当前入口直接�
 每个样本在实际校准加载时检查图片输入及展开后的长度，不再提前重复遍历校准集。
 图像展开后超长直接报错，不切断图片 token；不计算输入哈希。
 messages 模式使用 seed=42 的确定性排序；这是
-独立于原 raw 文本的校准实验，五阶段算法不变。
+独立于原 raw 文本的校准实验，算法配方不变。
 
 运行脚本直接执行量化，不提供预览或仅检查模式。源、输出、offload 目录须相互独立，后两者使用新目录，由使用者配置，脚本不再校验这些参数。需要同步本次配套的 llm-compressor 框架模块并安装，不能仅复制 example 到旧版本；compressed-tensors 和 Transformers 要求不变。
 
-配方直接在 example 中声明：`config_groups` 包含 dense/routed/shared 三组正则、位宽、激活格式和 observer，`recipe` 是普通的 modifier 字典。没有 `Glm53W4A8Recipe` 类或专用 entrypoint，也不从框架函数生成 recipe。example 分别调用原生 oneshot，保留原有五阶段生命周期边界。保存使用 `model.save_pretrained(..., save_compressed=True)`，随后调用导出适配器保留三组 CT 元数据和推理端匹配规则。
+配方直接在 example 中声明：`config_groups` 逐项列出 dense/routed/shared 三组正则、位宽、激活格式和 observer；共用的 W8/A8 参数采用独立字典副本，避免组间共享可变配置。`recipe` 是含 QuaRot、FlexSmooth、统一量化器的普通字典，没有配方生成函数、专用 recipe 类或 per-family 执行循环。保存使用 `model.save_pretrained(..., save_compressed=True)`，随后调用导出适配器保留三组 CT 元数据和推理端匹配规则。
 
 数据读取位于通用 `datasets/calibration.py`，严格权重量化 observer 位于 `observers/strict.py`。GLM 专用模块仅承担真实的模型行为：MTP 参数注册与加载收尾、临时校准前向、旋转/平滑拓扑及 CT 命名空间检查。正则只能选择层，不能完成 norm 折叠、共享消费者补偿、MTP 输入构造或改变校准前向；当前通用 QuaRot/FlexSmooth 尚不能直接覆盖这些行为，因此保留相应适配，不用名称替换冒充实现等价。
 
 拓扑与裸参数访问集中在 `modeling/glm5_next/transforms.py`。两个 modifier 的生命周期分别位于 `modifiers/transform/quarot/glm5_next.py` 和 `modifiers/transform/flex_smooth/glm5_next.py`，由原生 modifier 工厂发现；算法目录顶层不再放混合模型模块。此调整仅改变代码位置，保留 modifier 名称、recipe 内容、数值计算与导出契约。
+
+GLM 专用的 CT 导出元数据、MLP/MTP 范围及 checkpoint 校验集中在 `modeling/glm5_next/export.py`，与模型适配放在一起。通用 Transformers 压缩目录不再包含该模型专用文件；example 继续调用原生保存，再进行相同的导出收尾和检查。
 
 FlexSmooth 始终执行严格 full-tensor 搜索，不提供分块选项。相对旧分块实现，峰值内存可能增加；OOM 不会自动改为近似搜索或丢弃 token。所有设备统一使用原生 `load_context` 加载和转换 MoE。
 
@@ -78,6 +80,6 @@ FlexSmooth 始终执行严格 full-tensor 搜索，不提供分块选项。相�
 
 本地验证覆盖文本/图像浮点 logits、保存重载、真实 sequential 校准、完整示例执行、FP32/BF16 权重经 oneshot/CT 导出后 scale/整数码逐值检查。真实全模型 NPU、稀疏检索、SFA 吸收、动态 C8、TP/EP、graph 与任务精度仍须目标机器验收，不能仅从 shape 推断通过。
 
-本次为结构迁移，基线为 `15bbe60b411a92ba39fd224851d153d42492f35f` 的同名 example。旋转空间、校准前向、full-tensor 搜索、存储 dtype 的 SSZ 拟合、量化范围及五阶段顺序保持原实现。图文 256 条仍是数据扩展；上述 BF16 down projection 边界说明继续适用。
+此前结构迁移的数学基线为 `15bbe60b411a92ba39fd224851d153d42492f35f` 的同名 example。本次简化基于 `00dd6ec48`，只改配方声明和权重量化调用的组织；旋转空间、校准前向、full-tensor 搜索、存储 dtype 的 SSZ 拟合、量化范围和预处理顺序不变。图文 256 条仍是数据扩展；上述 BF16 down projection 边界说明继续适用。
 
-本次回归为 87 项通过、5 项因缺少 torchvision 跳过，覆盖 example 中的原生 oneshot/保存流程、GLM 校准/变换/导出、modifier 工厂发现与配方重载，以及通用 SSZ。此前独立对比 24 组 FP32/BF16/FP16、INT4/INT8、MinMax/SSZ 设置，scale 与整数码逐位一致；本次未改这些数学核。全模型 NPU 或任务精度仍需目标环境验收。
+本次 GLM 回归为 34 项通过、5 项因缺少 torchvision 跳过。其中 5 组对照覆盖 FP32/BF16、MTP 开关，以及没有 dense MLP 的模型：从相同的预处理后权重出发，比较三次独立量化与一次统一量化，全部保存张量的键、dtype、数值及完整 quantization_config 均一致。独立的配方配置比对也确认三组正则、层号范围、observer 与格式不变。本次没有修改框架算法源码。此前独立对比 24 组权重求解设置的结论继续适用；全模型 NPU 耗时与任务精度仍需目标环境验收。

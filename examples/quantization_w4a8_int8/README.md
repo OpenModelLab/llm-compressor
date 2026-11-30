@@ -57,11 +57,14 @@ retired. The current implementation is organized as follows:
 | GLM FlexSmooth lifecycle | `modifiers/transform/flex_smooth/glm5_next.py` |
 | Architecture-independent strict weight observers | `observers/strict.py` |
 | HF text/image calibration inputs | `datasets/calibration.py` |
-| CT metadata and export checks | `transformers/compression/glm53.py` |
+| CT metadata and export checks | `modeling/glm5_next/export.py` |
 
-The five native `oneshot` calls stay visible in the example, preserving rotation,
-collection and quantization lifecycle boundaries. After native compressed save,
-`finalize_export` retains all three groups and serving target aliases.
+The three native `oneshot` calls stay visible: rotation, calibrated smoothing,
+then one `QuantizationModifier` with dense/routed/shared config groups. The
+groups are declared explicitly, without a conditional recipe generator or
+per-family execution loop. Common call arguments are declared once. After
+native compressed save, `finalize_export` retains all three groups and serving
+target aliases.
 
 A target regex selects a module; it cannot fold a norm, compensate every branch
 of a rotation, construct MTP inputs or define a calibration forward. The GLM
