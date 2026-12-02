@@ -11,6 +11,13 @@ from compressed_tensors.utils.safetensors_load import (
 )
 
 from llmcompressor.entrypoints.model_free.converter import ModelFreePtqConverter
+from llmcompressor.entrypoints.model_free.mxfp_dequantizer import MXFPDequantizer
+from llmcompressor.entrypoints.model_free.shard_bypass import (
+    BypassPlan,
+    build_conversion_view,
+    find_bypass_shards,
+    merge_bypassed_shards,
+)
 from llmcompressor.entrypoints.model_free.spinquant import (
     SpinQuantConverter,
     SpinQuantConverterMapping,
@@ -20,7 +27,16 @@ from llmcompressor.entrypoints.model_free.validate import (
     validate_safetensors_index,
 )
 
-__all__ = ["model_free_ptq", "SpinQuantConverter", "SpinQuantConverterMapping"]
+__all__ = [
+    "model_free_ptq",
+    "MXFPDequantizer",
+    "BypassPlan",
+    "build_conversion_view",
+    "find_bypass_shards",
+    "merge_bypassed_shards",
+    "SpinQuantConverter",
+    "SpinQuantConverterMapping",
+]
 
 
 def model_free_ptq(
