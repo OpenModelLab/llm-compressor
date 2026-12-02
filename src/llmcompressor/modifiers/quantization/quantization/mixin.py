@@ -258,9 +258,10 @@ class QuantizationMixin(HooksMixin):
             # calibration pipelines never forward (the draft only runs in the
             # training loss). A data-dependent weight observer (the default
             # ``imatrix_mse``) therefore has no activation statistics for them
-            # and produces a degenerate scale. The MX scale itself is data-free
-            # (``generate_mx_scales`` uses only the weight block max), so force
-            # the draft's weight observer to ``memoryless_minmax``.
+            # and produces a degenerate scale, so it is downgraded to
+            # ``memoryless_minmax``. Data-free observers selected by the
+            # recipe (e.g. ``mxfp4_ceil_x``) only read the weights and are
+            # kept, so the draft is quantized like the backbone.
             self._initialize_observers(
                 module, force_datafree="mtp" in name
             )
