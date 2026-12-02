@@ -9,6 +9,7 @@ from compressed_tensors.quantization import (
     QuantizationStatus,
 )
 from compressed_tensors.quantization.lifecycle.forward import forward_quantize
+from compressed_tensors.registry import standardize_lookup_name
 from compressed_tensors.utils import (
     getattr_chain,
     update_offload_parameter,
@@ -33,6 +34,17 @@ __all__ = [
 ]
 
 
+# Weight observers that depend on activation statistics gathered by forward
+# hooks. They cannot produce a meaningful scale for modules that are never
+# forwarded during calibration (e.g. MTP draft layers) and are downgraded to
+# ``memoryless_minmax`` there. Every other weight observer is data-free
+# (``memoryless_*``, ``mxfp4_ceil_x``, ``mxfp8_mse_round``, ...). Names are
+# stored in the registry's standardized form.
+_DATA_DEPENDENT_WEIGHT_OBSERVERS = frozenset(
+    standardize_lookup_name(name) for name in ("imatrix_mse", "nvfp4_expanded_imatrix")
+)
+
+
 def initialize_observer(
     module: Module,
     base_name: str,
@@ -48,11 +60,14 @@ def initialize_observer(
 
     :param module: torch.nn.Module that the observer is being attached to
     :param base_name: str used to name the observer attribute
-    :param force_datafree: force the weight observer to a data-free observer
-        (memoryless_minmax). Used for modules that never run during calibration
-        (e.g. MTP draft layers living outside the traced forward graph), where a
-        data-dependent observer such as ``imatrix_mse`` would have no activation
-        statistics and would produce a degenerate MX scale.
+    :param force_datafree: downgrade a data-dependent weight observer (one
+        that needs activation statistics) to the data-free
+        ``memoryless_minmax``. Used for modules that never run during
+        calibration (e.g. MTP draft layers living outside the traced forward
+        graph), where an observer such as ``imatrix_mse`` would have no
+        activation statistics and would produce a degenerate MX scale.
+        Data-free observers (``memoryless_*``, ``mxfp4_ceil_x``,
+        ``mxfp8_mse_round``, ...) are kept as configured.
     """
     if base_name == "weight":
         arg_name = "weights"
@@ -89,10 +104,21 @@ def initialize_observer(
     if base_name == "weight" and force_datafree:
         # MTP draft layers (model.mtp subtree) are not forwarded during the
         # calibration pipelines, so a data-dependent weight observer cannot
-        # accumulate activation statistics. The MX (MXFP4/MXFP8) scale itself
-        # is data-free (generate_mx_scales uses only the weight block max), so
-        # memoryless_minmax produces the correct scale without activations.
-        observer = "memoryless_minmax"
+        # accumulate activation statistics. Only such observers are
+        # downgraded to ``memoryless_minmax``; a data-free observer that the
+        # recipe selected explicitly (e.g. ``mxfp4_ceil_x``, ``mxfp8_mse_round``,
+        # ``memoryless_mse``) depends on the weights alone and is kept, so the
+        # draft is quantized with the same algorithm as the backbone.
+        data_dependent = (
+            standardize_lookup_name(observer) in _DATA_DEPENDENT_WEIGHT_OBSERVERS
+        )
+        if data_dependent:
+            logger.info(
+                f"MTP module {getattr(module, 'name', type(module).__name__)!s} is "
+                f"never forwarded; overriding data-dependent weight observer "
+                f"'{observer}' with 'memoryless_minmax'",
+            )
+            observer = "memoryless_minmax"
 
     if args is not None and args.dynamic is not True:
         observer = Observer.load_from_registry(observer, base_name=base_name, args=args)
