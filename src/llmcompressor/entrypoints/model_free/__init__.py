@@ -23,6 +23,10 @@ from llmcompressor.entrypoints.model_free.spinquant import (
     SpinQuantConverter,
     SpinQuantConverterMapping,
 )
+from llmcompressor.entrypoints.model_free.static_schedule import (
+    convert_checkpoint_static,
+    is_static_schedule_device,
+)
 from llmcompressor.entrypoints.model_free.validate import (
     validate_config,
     validate_safetensors_index,
@@ -35,6 +39,8 @@ __all__ = [
     "build_conversion_view",
     "find_bypass_shards",
     "merge_bypassed_shards",
+    "convert_checkpoint_static",
+    "is_static_schedule_device",
     "OverthinkPenalizer",
     "SpinQuantConverter",
     "SpinQuantConverterMapping",
@@ -81,7 +87,9 @@ def model_free_ptq(
         out of host memory.
     :param device: device(s) for quantization. Accepts a single device
         string/object or a list. When multiple devices are given, shards
-        are dynamically assigned based on real-time GPU memory.
+        are dynamically assigned based on real-time GPU memory. Accelerators
+        whose allocator is not a ``DeviceAllocator`` (e.g. NPU) are assigned
+        shards round-robin with ``max_workers`` shards in flight per device.
     :param converter: optional converter to apply to the checkpoint before
         running model-free PTQ. Accepts a single converter, a list, or a tuple;
         they run in the given order and model-free PTQ is applied last. A
@@ -101,6 +109,22 @@ def model_free_ptq(
     else:
         converters = [converter]
     converters.append(mfptq)
+
+    if device is not None and any(
+        is_static_schedule_device(d)
+        for d in (device if isinstance(device, list) else [device])
+    ):
+        # torch_npu's allocator is not a DeviceAllocator, so compressed_tensors'
+        # free-memory scheduler cannot run; distribute shards statically instead.
+        devices = [str(d) for d in (device if isinstance(device, list) else [device])]
+        convert_checkpoint_static(
+            model_stub=model_stub,
+            save_directory=save_directory,
+            converters=converters,
+            devices=devices,
+            max_workers_per_device=max_workers if isinstance(max_workers, int) else 1,
+        )
+        return
 
     convert_checkpoint(
         model_stub=model_stub,
