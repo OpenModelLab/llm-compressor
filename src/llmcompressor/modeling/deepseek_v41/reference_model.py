@@ -433,6 +433,15 @@ def _move_buffers(module: torch.nn.Module, device: str | torch.device) -> None:
         for name, buffer in list(sub.named_buffers(recurse=False)):
             if buffer.device.type != torch.device(device).type:
                 sub._buffers[name] = buffer.to(device)
+        # The reference also caches the rotary table as a plain attribute of
+        # its indexer; it is not a registered buffer but must follow as well.
+        cached = getattr(sub, "freqs_cis", None)
+        if (
+            "freqs_cis" not in sub._buffers
+            and isinstance(cached, torch.Tensor)
+            and cached.device.type != torch.device(device).type
+        ):
+            sub.freqs_cis = cached.to(device)
 
 
 def offload_module(module: torch.nn.Module) -> None:
