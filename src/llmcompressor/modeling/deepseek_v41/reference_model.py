@@ -400,10 +400,23 @@ def hydrate_module(
 
     with torch.no_grad():
         _replace_parameters(module, decoded)
+    _move_buffers(module, device)
+
+
+def _move_buffers(module: torch.nn.Module, device: str | torch.device) -> None:
+    """Move the buffers of ``module`` to ``device``.
+
+    The rotary tables and the cache scratch buffers are created on CPU when the
+    model is built; a block hydrated onto another device needs them there.
+    """
+    for sub in module.modules():
+        for name, buffer in list(sub.named_buffers(recurse=False)):
+            if buffer.device.type != torch.device(device).type:
+                sub._buffers[name] = buffer.to(device)
 
 
 def offload_module(module: torch.nn.Module) -> None:
-    """Release the parameters of ``module`` back to ``meta``."""
+    """Release the parameters of ``module`` back to ``meta`` and its buffers to CPU."""
     with torch.no_grad():
         _replace_parameters(
             module,
@@ -411,6 +424,7 @@ def offload_module(module: torch.nn.Module) -> None:
                 parameter.shape, dtype=parameter.dtype, device="meta"
             ),
         )
+    _move_buffers(module, "cpu")
     for sub in module.modules():
         if isinstance(sub, LazyEngramTable):
             sub.clear_cache()
