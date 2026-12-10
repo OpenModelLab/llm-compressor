@@ -156,6 +156,9 @@ class _KeyedSharedRuntime:
     into it, and later layers read through the published reference. The buffer
     must therefore stay live until the source block's forward returns;
     :meth:`seal` then replaces it with a private copy for that sample.
+
+    ``device`` is where the resident block runs; the index builders of the
+    reference implementation place their cached tables there.
     """
 
     _BUFFERS = ("compress_kv", "index_k")
@@ -163,6 +166,7 @@ class _KeyedSharedRuntime:
     def __init__(self):
         self._states: dict[object, types.SimpleNamespace] = {}
         self.key = None
+        self.device = "cpu"
 
     def reset(self) -> None:
         self._states.clear()
@@ -184,7 +188,7 @@ class _KeyedSharedRuntime:
         return getattr(self._state(), name)
 
     def __setattr__(self, name: str, value) -> None:
-        if name.startswith("_") or name == "key":
+        if name.startswith("_") or name in ("key", "device"):
             object.__setattr__(self, name, value)
         else:
             setattr(self._state(), name, value)
@@ -287,11 +291,27 @@ def build_reference_model(
         weight_map=weight_map,
     )
     module.shared_attn = reference.shared
+    _pin_index_builders(module)
     for layer_id in args.engram_layer_ids:
         model.layers[layer_id].engram.embed = LazyEngramTable(
             checkpoint, f"layers.{layer_id}.engram.embed"
         )
     return reference
+
+
+def _pin_index_builders(module: types.ModuleType) -> None:
+    """Make the cached attention index tables follow the resident block's device.
+
+    The reference builds and caches these tables without a device argument, so
+    they land on CPU even when the block runs elsewhere.
+    """
+    for name in ("get_window_topk_idxs", "get_dspark_topk_idxs"):
+        original = getattr(module, name)
+
+        def builder(*args, _original=original, **kwargs):
+            return _original(*args, **kwargs).to(module.shared_attn.device)
+
+        setattr(module, name, builder)
 
 
 def _materialize_buffers(

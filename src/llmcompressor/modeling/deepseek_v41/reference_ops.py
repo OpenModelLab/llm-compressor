@@ -190,6 +190,8 @@ def sparse_attn(
     """
     batch, seq, heads, dim = q.size()
     width = topk_idxs.size(-1)
+    # The reference builds its window indices on CPU and caches them.
+    topk_idxs = topk_idxs.to(kv.device)
 
     valid = topk_idxs != -1
     gathered = kv.gather(

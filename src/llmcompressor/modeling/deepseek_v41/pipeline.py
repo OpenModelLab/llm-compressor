@@ -289,6 +289,7 @@ def run_pipeline(
     stream = transforms.make_stream_rotation(args.dim)
     query = transforms.make_query_rotation(args.q_lora_rank)
     inverse_stream = transforms.inverse(stream) if options.rotate else None
+    reference.shared.device = options.device
     rotation_config = dict(transforms.ROTATION_CONFIG) if options.rotate else None
 
     states = [
