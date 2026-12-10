@@ -63,8 +63,12 @@ def test_up_down_search_lowers_the_int4_reconstruction_error():
 def test_up_down_smoothing_without_tokens_is_skipped():
     w3 = torch.nn.Linear(8, 4, bias=False)
     w2 = torch.nn.Linear(4, 8, bias=False)
-    result = smoothing.smooth_up_down(w3, w2, torch.empty(0, 4))
+    before = (w3.weight.clone(), w2.weight.clone())
+    # An expert that no calibration token reaches records nothing at all.
+    recorder = smoothing.ActivationRecorder()
+    result = smoothing.smooth_up_down(w3, w2, recorder.concatenated())
     assert result == {"alpha": None, "scale": None, "losses": []}
+    assert torch.equal(w3.weight, before[0]) and torch.equal(w2.weight, before[1])
 
 
 def test_norm_linear_smoothing_keeps_the_float_output():

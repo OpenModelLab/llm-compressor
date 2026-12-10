@@ -55,6 +55,13 @@ class ActivationRecorder:
         self.values.append(args[0].detach().float().cpu())
 
     def concatenated(self) -> torch.Tensor:
+        """All recorded inputs as one ``[tokens, channels]`` matrix.
+
+        A module that no calibration token reached has no records; an empty
+        ``[0, 0]`` matrix is returned so callers can skip it.
+        """
+        if not self.values:
+            return torch.empty(0, 0)
         return torch.cat(
             [value.reshape(-1, value.shape[-1]) for value in self.values], dim=0
         )
