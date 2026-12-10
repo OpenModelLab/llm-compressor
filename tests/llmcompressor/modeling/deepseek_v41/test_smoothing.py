@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# This file is a part of the vllm-ascend project.
+"""Smoothing keeps the float output and reduces the quantized reconstruction error."""
+
+import pytest
+import torch
+
+from llmcompressor.modeling.deepseek_v41 import smoothing
+
+ALPHA_GRID = tuple(round(index / 20, 2) for index in range(21))
+
+
+def _expert_inputs(tokens, inputs, intermediate, generator):
+    x = torch.randn(tokens, inputs, generator=generator)
+    w1 = torch.randn(intermediate, inputs, generator=generator) / inputs**0.5
+    w3 = torch.randn(intermediate, inputs, generator=generator) / inputs**0.5
+    w2 = (
+        torch.randn(2 * intermediate, intermediate, generator=generator)
+        / intermediate**0.5
+    )
+    # silu(w1 x) * (w3 x), without the SwiGLU clamp.
+    activations = torch.nn.functional.silu(x @ w1.T) * (x @ w3.T)
+    return activations, w3, w2
+
+
+def test_up_down_smoothing_keeps_the_float_output():
+    generator = torch.Generator().manual_seed(0)
+    activations, w3, w2 = _expert_inputs(64, 128, 256, generator)
+    expected = activations @ w2.T
+
+    w3_module = torch.nn.Linear(w3.shape[1], w3.shape[0], bias=False)
+    w2_module = torch.nn.Linear(w2.shape[1], w2.shape[0], bias=False)
+    w3_module.weight.data, w2_module.weight.data = w3.clone(), w2.clone()
+    result = smoothing.smooth_up_down(w3_module, w2_module, activations)
+
+    assert result["alpha"] in ALPHA_GRID
+    assert len(result["losses"]) == 21
+    scale = result["scale"]
+    # The scale is applied to the down projection's inputs and undone on the up
+    # projection's outputs, so the float product is unchanged.
+    torch.testing.assert_close(w2_module.weight, w2 * scale, rtol=1e-4, atol=1e-6)
+    torch.testing.assert_close(
+        w3_module.weight, w3 / scale.unsqueeze(-1), rtol=1e-4, atol=1e-6
+    )
+    produced = (activations / scale) @ w2_module.weight.T
+    assert ((produced - expected).norm() / expected.norm()).item() < 1e-4
+
+
+def test_up_down_search_lowers_the_int4_reconstruction_error():
+    generator = torch.Generator().manual_seed(1)
+    activations, w3, w2 = _expert_inputs(256, 128, 256, generator)
+    # One intermediate channel with a large outlier is hard to keep in INT4.
+    activations[:, 7] *= 40
+
+    alpha, losses = smoothing.search_up_down_alpha(activations, w2, step=10)
+
+    assert losses[ALPHA_GRID.index(alpha)] == min(losses)
+    assert losses[ALPHA_GRID.index(alpha)] < losses[0]
+
+
+def test_up_down_smoothing_without_tokens_is_skipped():
+    w3 = torch.nn.Linear(8, 4, bias=False)
+    w2 = torch.nn.Linear(4, 8, bias=False)
+    result = smoothing.smooth_up_down(w3, w2, torch.empty(0, 4))
+    assert result == {"alpha": None, "scale": None, "losses": []}
+
+
+def test_norm_linear_smoothing_keeps_the_float_output():
+    generator = torch.Generator().manual_seed(2)
+    tokens, width = 96, 128
+    activations = torch.randn(tokens, width, generator=generator)
+    activations = activations / activations.square().mean(-1, keepdim=True).sqrt()
+    consumers = [torch.nn.Linear(width, 64, bias=False) for _ in range(2)]
+    for consumer in consumers:
+        consumer.weight.data.normal_(0.0, 0.05, generator=generator)
+    norm = torch.nn.RMSNorm(width)
+    expected = sum(activations @ consumer.weight.T for consumer in consumers)
+
+    result = smoothing.smooth_norm_linear(norm, consumers, activations)
+
+    assert result["alpha"] in ALPHA_GRID and result["beta"] in ALPHA_GRID
+    result["scale"]
+    # The norm now divides by the scale and every consumer multiplies by it.
+    produced = sum(
+        (activations * norm.weight) @ consumer.weight.T for consumer in consumers
+    )
+    assert ((produced - expected).norm() / expected.norm()).item() < 1e-4
+
+
+def test_search_keeps_evenly_spaced_rows_only():
+    activations = torch.arange(100.0).reshape(100, 1)
+    kept = smoothing._search_tokens(activations, 10)
+    assert kept.shape == (10, 1)
+    assert kept[0, 0] == 0 and kept[-1, 0] == 99
+    assert smoothing._search_tokens(activations, 0) is activations
+
+
+def test_recorder_keeps_the_first_positional_input():
+    recorder = smoothing.ActivationRecorder()
+    module = torch.nn.Linear(4, 4)
+    handle = module.register_forward_pre_hook(recorder)
+    module(torch.ones(2, 3, 4))
+    module(torch.full((5, 4), 2.0))
+    handle.remove()
+
+    stacked = recorder.concatenated()
+    assert stacked.shape == (11, 4)
+    assert set(stacked.unique().tolist()) == {1.0, 2.0}
+    with pytest.raises(TypeError):
+        recorder(module, ())

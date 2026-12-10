@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+#
+# This file is a part of the vllm-ascend project.
+"""Activation-aware channel smoothing for the DeepSeek-V4.1-Flash W4A8 recipe.
+
+Both smoothings rescale an intermediate channel ``j`` by ``s_j`` and undo it in
+the consumer, which leaves the float output unchanged. They differ in what sits
+on either side of the channel:
+
+* ``up-down`` (``w3 -> w2`` of an expert): ``w3``'s output ``j`` is divided by
+  ``s_j`` and ``w2``'s input ``j`` is multiplied by ``s_j``. The scale is
+  ``|act_j|^alpha`` of the recorded ``w2`` inputs, i.e. the routed
+  ``weight * silu(clamp(w1 x)) * clamp(w3 x)``. ``alpha`` in ``[0, 1]`` is
+  searched by quantizing the candidate pair the way it is deployed (INT8
+  per-token activations, INT4 per-channel SSZ weights) and comparing with the
+  float product. Ties go to the larger ``alpha``.
+* ``norm-linear``: the norm output is divided by ``s`` and every consumer's
+  input channel is multiplied by ``s``. The scale is
+  ``max|act|^alpha / max|W|^-beta``; the search follows the FlexSmooth order
+  (``alpha`` with ``beta = 1 - alpha``, then ``beta``) with an INT8 proxy on
+  both sides.
+
+The reference msModelSlim recipe applies ``up-down`` to the routed experts
+only and ``norm-linear`` to ``attn_norm`` and ``attn.q_norm`` only.
+"""
+
+import math
+
+import torch
+from compressed_tensors.quantization import QuantizationArgs
+
+from llmcompressor.modeling.deepseek_v41 import smooth_search
+from llmcompressor.modifiers.quantization.ssz.observer import _ssz_qparams
+
+INT4_PER_CHANNEL = QuantizationArgs(
+    num_bits=4, type="int", strategy="channel", symmetric=True, dynamic=False
+)
+INT4_MAX = 7
+INT4_MIN = -8
+SCALE_FLOOR = 1e-5
+
+
+class ActivationRecorder:
+    """Forward pre-hook that keeps the first positional input of a module."""
+
+    def __init__(self):
+        self.values: list[torch.Tensor] = []
+
+    def __call__(self, module, args) -> None:
+        if not args:
+            raise TypeError(
+                f"{type(module).__name__} takes its activation as a keyword only"
+            )
+        self.values.append(args[0].detach().float().cpu())
+
+    def concatenated(self) -> torch.Tensor:
+        return torch.cat(
+            [value.reshape(-1, value.shape[-1]) for value in self.values], dim=0
+        )
+
+
+def _search_tokens(activations: torch.Tensor, limit: int) -> torch.Tensor:
+    """Keep at most ``limit`` evenly spaced rows of a CPU activation matrix."""
+    if limit <= 0 or activations.shape[0] <= limit:
+        return activations
+    picks = torch.linspace(0, activations.shape[0] - 1, limit).round().long()
+    return activations[picks]
+
+
+def _int4_fake_quant(weight: torch.Tensor, step: int) -> torch.Tensor:
+    """Per-channel symmetric INT4 with an SSZ-fitted scale, as deployed for ``w2``."""
+    scale, _ = _ssz_qparams(weight, INT4_PER_CHANNEL, step)
+    codes = (weight / scale).round().clamp(INT4_MIN, INT4_MAX)
+    return codes * scale
+
+
+def search_up_down_alpha(
+    activations: torch.Tensor, weight: torch.Tensor, step: int
+) -> tuple[float, list[float]]:
+    """Search ``alpha`` for the ``w2`` input ``activations`` and the ``w2`` ``weight``.
+
+    The candidate scale is ``max|act|^alpha``; the error is the relative RMSE of
+    ``Q8(act / s) Q4(weight s)ᵀ`` against ``act weightᵀ``.
+    """
+    amax = activations.abs().amax(dim=0, keepdim=True)
+    golden = activations @ weight.T
+    reference = golden.square().mean().sqrt().clamp_min(torch.finfo(torch.float32).eps)
+
+    losses = []
+    for index in range(21):
+        alpha = round(index / 20, 2)
+        scale = amax.pow(alpha).clamp_min(SCALE_FLOOR)
+        quantized = (
+            smooth_search._row_int8(activations / scale)
+            @ _int4_fake_quant(weight * scale, step).T
+        )
+        losses.append(((quantized - golden).square().mean().sqrt() / reference).item())
+    best_loss, best_alpha = math.inf, 0.0
+    for index, loss in enumerate(losses):
+        # Later candidates tie-win, so the larger alpha is kept on equal loss.
+        if math.isfinite(loss) and loss <= best_loss:
+            best_loss, best_alpha = loss, round(index / 20, 2)
+    if not math.isfinite(best_loss):
+        raise smooth_search.NoFiniteCandidateError(
+            "up-down search has no finite candidate"
+        )
+    return best_alpha, losses
+
+
+@torch.no_grad()
+def smooth_up_down(w3, w2, activations: torch.Tensor, *, search_step: int = 10) -> dict:
+    """Smooth one expert in place from the recorded inputs of its ``w2``.
+
+    ``activations`` is ``[tokens, intermediate]`` on the device of the weights.
+    Returns the chosen ``alpha``, the applied scale and the search losses.
+    """
+    if activations.shape[0] == 0:
+        return {"alpha": None, "scale": None, "losses": []}
+    activations = activations.to(w2.weight.device, torch.float32)
+    weight = w2.weight.detach().float()
+    alpha, losses = search_up_down_alpha(activations, weight, search_step)
+
+    # The deployed scale uses the mean magnitude, not the search maximum.
+    scale = activations.abs().mean(dim=0).pow(alpha).clamp_min(SCALE_FLOOR)
+    w2.weight.copy_(weight * scale)
+    w3.weight.copy_(w3.weight.detach().float() / scale.unsqueeze(-1))
+    del activations, weight
+    return {"alpha": alpha, "scale": scale.cpu(), "losses": losses}
+
+
+@torch.no_grad()
+def smooth_norm_linear(
+    norm, consumers, activations: torch.Tensor, *, search_tokens: int = 8192
+) -> dict:
+    """Smooth a norm and its consumers in place from the recorded norm output.
+
+    ``activations`` is ``[tokens, channels]`` on CPU; at most ``search_tokens``
+    evenly spaced rows take part in the search.
+    """
+    activations = _search_tokens(activations, search_tokens).to(
+        norm.weight.device, torch.float32
+    )
+    weights = [consumer.weight.detach().float() for consumer in consumers]
+    if any(weight.shape[1] != activations.shape[1] for weight in weights):
+        raise ValueError("a norm consumer does not read the norm output width")
+
+    def loss(alpha: float, beta: float) -> float:
+        return sum(
+            smooth_search.reconstruction_loss(activations, weight, alpha, beta)
+            for weight in weights
+        )
+
+    result = smooth_search._search_candidates(loss)
+    activation_max = activations.abs().amax(dim=0)
+    weight_max = torch.stack([weight.abs().amax(dim=0) for weight in weights]).amax(
+        dim=0
+    )
+    scale = smooth_search.smooth_scale(
+        activation_max, weight_max, result.alpha, result.beta
+    )
+
+    for consumer, weight in zip(consumers, weights):
+        consumer.weight.copy_(weight * scale)
+    # The gain left the consumers when the norm was fused; it now carries the
+    # inverse of the smoothing scale.
+    norm.weight.copy_(norm.weight.detach().float() / scale)
+    return {
+        "alpha": result.alpha,
+        "beta": result.beta,
+        "scale": scale.cpu(),
+        "loss": result.loss,
+    }
