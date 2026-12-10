@@ -203,9 +203,11 @@ def test_pipeline_reports_the_smoothing_results(tiny_run):
     assert saved == report
     assert len(report["layers"]) == 5
     for layer in report["layers"]:
-        assert 0 < layer["experts_smoothed"] <= 8
+        smoothed = [alpha for alpha in layer["expert_alpha"] if alpha is not None]
+        # Experts without a calibration token are reported as null and skipped.
+        assert 0 < len(smoothed) == layer["experts_smoothed"] <= 8
         assert len(layer["expert_alpha"]) == 8
-        assert all(0.0 <= alpha <= 1.0 for alpha in layer["expert_alpha"])
+        assert all(0.0 <= alpha <= 1.0 for alpha in smoothed)
         assert 0.0 <= layer["attn_norm"]["alpha"] <= 1.0
         assert 0.0 <= layer["query_norm"]["beta"] <= 1.0
 
