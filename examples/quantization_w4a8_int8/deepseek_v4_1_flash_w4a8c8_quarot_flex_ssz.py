@@ -26,7 +26,7 @@ checkpoint's chat template, for example the science/code profiles of the
 GLM-5.3-Flash calibration set (``text_quick_192.jsonl``). Image content is not
 supported yet.
 
-The output includes tokenizer files, the original Engram table shards,
+The output includes tokenizer files, byte-preserved Engram table tensors,
 ``optional/quarot.safetensors``, unrotated draft copies of the embedding and head,
 and ``calibration_report.json``.
 
@@ -36,7 +36,8 @@ Example::
       examples/quantization_w4a8_int8/deepseek_v4_1_flash_w4a8c8_quarot_flex_ssz.py \\
       --model /mnt/models/DeepSeek-V4.1-Flash-1017 \\
       --calibration-data /mnt/data/calib/text_quick_192.jsonl \\
-      --save-dir /mnt/models/DeepSeek-V4.1-Flash-1017-w4a8c8-llmc --device npu:0
+      --save-dir /mnt/models/DeepSeek-V4.1-Flash-1017-w4a8c8-llmc \\
+      --device npu:0 --software-mxfp
 """
 
 import argparse
@@ -83,6 +84,11 @@ def parse_args() -> argparse.Namespace:
         "--device",
         default="npu:0",
         help="device that holds one decoder layer at a time",
+    )
+    parser.add_argument(
+        "--software-mxfp",
+        action="store_true",
+        help="decode MXFP weights on CPU and emulate E4M3 in the forward (use on A2)",
     )
     parser.add_argument(
         "--expert-step",
@@ -133,7 +139,10 @@ def main() -> None:
         args.model, trust_remote_code=args.trust_remote_code
     )
     reference = reference_model.build_reference_model(
-        checkpoint_dir=args.model, tokenizer=tokenizer, max_seq_len=args.max_seq_length
+        checkpoint_dir=args.model,
+        tokenizer=tokenizer,
+        max_seq_len=args.max_seq_length,
+        software_mxfp=args.software_mxfp,
     )
     calibration_ids = reference_model.load_calibration_ids(
         tokenizer,

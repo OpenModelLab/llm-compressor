@@ -16,6 +16,38 @@ import torch
 from llmcompressor.modeling.deepseek_v41 import reference_ops
 
 
+def test_e4m3_emulation_matches_native_cpu_at_rounding_boundaries():
+    representable = (
+        torch.arange(127, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+    )
+    midpoints = torch.cat(
+        [(representable[:-1] + representable[1:]) / 2, torch.tensor([464.0])]
+    )
+    positive = torch.cat(
+        [
+            representable,
+            midpoints,
+            midpoints.nextafter(torch.zeros_like(midpoints)),
+            midpoints.nextafter(torch.full_like(midpoints, torch.inf)),
+            torch.tensor([torch.inf, torch.nan]),
+        ]
+    )
+    values = torch.cat([positive, -positive])
+    expected = values.to(torch.float8_e4m3fn).float()
+    actual = reference_ops._emulate_e4m3(values)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0, equal_nan=True)
+    assert torch.equal(actual[actual == 0].signbit(), expected[expected == 0].signbit())
+
+
+def test_e4m3_emulation_can_match_a_nonsaturating_cpu_cast(monkeypatch):
+    monkeypatch.setattr(reference_ops, "_cpu_e4m3_saturates", lambda: False)
+    values = torch.tensor([464.0, 464.01, 480.0, -torch.inf])
+    expected = torch.tensor([448.0, torch.nan, torch.nan, torch.nan])
+    torch.testing.assert_close(
+        reference_ops._emulate_e4m3(values), expected, atol=0, rtol=0, equal_nan=True
+    )
+
+
 def _reference_sinkhorn(mixes, hc_scale, hc_base, hc_mult, iters, eps):
     pre = torch.sigmoid(mixes[..., :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + eps
     post = 2 * torch.sigmoid(

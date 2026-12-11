@@ -22,6 +22,7 @@ import json
 import sys
 import types
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -146,6 +147,7 @@ class ReferenceModel:
     checkpoint: Path
     weight_map: dict[str, str]
     shared: _KeyedSharedRuntime = field(default_factory=_KeyedSharedRuntime)
+    software_mxfp: bool = False
 
 
 def _load_file_module(name: str, path: Path) -> types.ModuleType:
@@ -194,6 +196,7 @@ def build_reference_model(
     tokenizer=None,
     max_seq_len: int = 2048,
     max_batch_size: int = 1,
+    software_mxfp: bool = False,
 ) -> ReferenceModel:
     """Construct the reference model on ``meta`` with BF16 weights."""
     checkpoint = Path(checkpoint_dir)
@@ -201,6 +204,9 @@ def build_reference_model(
     module.Linear = CalibrationLinear
     module.ColumnParallelLinear = CalibrationLinear
     module.RowParallelLinear = CalibrationLinear
+    if software_mxfp:
+        module.act_quant = partial(module.act_quant, emulate_e4m3=True)
+        module.fp4_act_quant = partial(module.fp4_act_quant, emulate_e4m3=True)
 
     weight_map = json.loads((checkpoint / "model.safetensors.index.json").read_text())[
         "weight_map"
@@ -256,6 +262,7 @@ def build_reference_model(
         model=model,
         checkpoint=checkpoint,
         weight_map=weight_map,
+        software_mxfp=software_mxfp,
     )
     module.shared_attn = reference.shared
     _pin_index_builders(module)
@@ -325,8 +332,8 @@ def decode_checkpoint_tensor(
 ) -> torch.Tensor:
     """Load one checkpoint tensor, decoding MXFP4/MXFP8 storage to BF16 on ``device``.
 
-    Decoding on the target device keeps a slow CPU dequantize out of the
-    per-layer critical path; the raw FP4/FP8 bytes are what crosses the bus.
+    The software MXFP path decodes on CPU before transferring BF16 to the
+    calibration device, so the device never receives an MXFP tensor.
     """
     stems = [name]
     if (
@@ -334,6 +341,7 @@ def decode_checkpoint_tensor(
         and f"{name[: -len('.weight')]}.scale" in reference.weight_map
     ):
         stems.append(f"{name[: -len('.weight')]}.scale")
+    decode_device = "cpu" if reference.software_mxfp and len(stems) > 1 else device
     tensors = {}
     for tensor_name in stems:
         with safe_open(
@@ -345,10 +353,11 @@ def decode_checkpoint_tensor(
         if tensor.dtype == torch.float8_e8m0fnu:
             # The dequantizer accepts raw E8M0 bytes.
             tensor = tensor.view(torch.uint8)
-        tensors[tensor_name] = tensor.to(device)
+        tensors[tensor_name] = tensor.to(decode_device)
     if len(tensors) == 1:
         return next(iter(tensors.values()))
-    return MXFPDequantizer(dtype=torch.bfloat16).process(tensors)[name]
+    decoded = MXFPDequantizer(dtype=torch.bfloat16).process(tensors)[name]
+    return decoded.to(device)
 
 
 def _replace_parameters(module: torch.nn.Module, factory) -> None:

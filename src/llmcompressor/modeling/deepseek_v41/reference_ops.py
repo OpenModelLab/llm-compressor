@@ -22,6 +22,8 @@ elements of the last dimension, rounded up to a power of two for E8M0 scales,
 and saturation at the format maximum.
 """
 
+from functools import cache
+
 import torch
 
 FP8_MAX = 448.0
@@ -38,6 +40,33 @@ def _e8m0_scale(amax: torch.Tensor, maximum: float, floor: float) -> torch.Tenso
     return torch.exp2(torch.ceil(torch.log2((amax / maximum).clamp_min(floor))))
 
 
+@cache
+def _cpu_e4m3_saturates() -> bool:
+    """Match the installed CPU cast's overflow behavior across torch releases."""
+    overflow = torch.tensor(480.0, device="cpu", dtype=torch.float32)
+    return bool(overflow.to(torch.float8_e4m3fn).float().isfinite())
+
+
+def _emulate_e4m3(value: torch.Tensor) -> torch.Tensor:
+    """Round FP32 to E4M3FN and back using only FP32 operations."""
+    magnitude = value.abs()
+    bounded = magnitude.clamp_max(FP8_MAX)
+    # The minimum normal exponent is -6; subnormals use that bin's spacing.
+    exponent = bounded.clamp_min(2**-6).log2().floor()
+    spacing = torch.exp2(exponent - 3)
+    rounded = (bounded / spacing).round() * spacing
+    if not _cpu_e4m3_saturates():
+        # At the overflow midpoint 464, ties-to-even selects 448.
+        rounded = rounded.masked_fill(magnitude > 464, float("nan"))
+    return torch.copysign(rounded, value)
+
+
+def _round_e4m3(value: torch.Tensor, emulate: bool) -> torch.Tensor:
+    if emulate:
+        return _emulate_e4m3(value)
+    return value.to(torch.float8_e4m3fn).float()
+
+
 def _quantize_dequantize(
     value: torch.Tensor,
     block_size: int,
@@ -45,6 +74,7 @@ def _quantize_dequantize(
     *,
     power_of_two_scale: bool,
     scale_dtype: torch.dtype | None = None,
+    emulate_e4m3: bool = False,
 ) -> torch.Tensor:
     """Quantize-dequantize ``value`` per ``block_size`` elements of its last axis."""
     rows = value.reshape(-1, block_size).float()
@@ -53,13 +83,13 @@ def _quantize_dequantize(
         scale = (amax / FP8_MAX).clamp_min(1e-4)
         if power_of_two_scale:
             scale = torch.exp2(torch.ceil(torch.log2(scale)))
-        codes = (rows / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).float()
+        codes = _round_e4m3((rows / scale).clamp(-FP8_MAX, FP8_MAX), emulate_e4m3)
     elif scale_dtype == torch.float8_e8m0fnu:
         scale = _e8m0_scale(amax, FP4_MAX, 6 * 2**-126)
         codes = _to_fp4(rows / scale)
     else:
         # An E4M3 scale, as used for the compressed KV latent (groups of 16).
-        scale = (amax / FP4_MAX).clamp_min(2**-9).to(torch.float8_e4m3fn).float()
+        scale = _round_e4m3((amax / FP4_MAX).clamp_min(2**-9), emulate_e4m3)
         codes = _to_fp4(rows / scale)
     return (codes * scale).reshape(value.shape).to(value.dtype)
 
@@ -80,6 +110,8 @@ def act_quant(
     scale_fmt: str | None = None,
     scale_dtype: torch.dtype = torch.float32,
     inplace: bool = False,
+    *,
+    emulate_e4m3: bool = False,
 ):
     """Block-wise FP8 quantize-dequantize; mirrors ``kernel.act_quant``."""
     if x.size(-1) % block_size:
@@ -92,7 +124,11 @@ def act_quant(
         )
     x.copy_(
         _quantize_dequantize(
-            x, block_size, FP8_MAX, power_of_two_scale=scale_fmt is not None
+            x,
+            block_size,
+            FP8_MAX,
+            power_of_two_scale=scale_fmt is not None,
+            emulate_e4m3=emulate_e4m3,
         )
     )
     return x
@@ -103,6 +139,8 @@ def fp4_act_quant(
     block_size: int = 32,
     inplace: bool = False,
     scale_dtype: torch.dtype = torch.float8_e8m0fnu,
+    *,
+    emulate_e4m3: bool = False,
 ):
     """Block-wise FP4 quantize-dequantize; mirrors ``kernel.fp4_act_quant``."""
     if x.size(-1) % block_size:
@@ -115,7 +153,12 @@ def fp4_act_quant(
         )
     x.copy_(
         _quantize_dequantize(
-            x, block_size, FP4_MAX, power_of_two_scale=True, scale_dtype=scale_dtype
+            x,
+            block_size,
+            FP4_MAX,
+            power_of_two_scale=True,
+            scale_dtype=scale_dtype,
+            emulate_e4m3=emulate_e4m3,
         )
     )
     return x

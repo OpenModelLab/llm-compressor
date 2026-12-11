@@ -23,15 +23,16 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
+from llmcompressor.modeling.deepseek_v41 import export as checkpoint_export
 from llmcompressor.modeling.deepseek_v41 import pipeline, reference_model, transforms
 
 from .conftest import OFFICIAL_INFERENCE_DIR, requires_official
 
-LINEAR_PREFIXES = (".attn.", ".ffn.")
+LINEAR_PREFIXES = (".attn.", ".ffn.", ".engram.")
 
 
 def _write_tiny_checkpoint(directory: Path, reference) -> Path:
-    """Write ``config.json``, ``inference/`` and one sharded safetensors file."""
+    """Write a checkpoint with small Engram projections beside the table."""
     checkpoint = directory / "checkpoint"
     (checkpoint / "inference").mkdir(parents=True)
     for name in ("model.py", "engram.py", "vision.py"):
@@ -77,6 +78,9 @@ def _write_tiny_checkpoint(directory: Path, reference) -> Path:
             )
         else:
             tensors[name] = value
+    for name in tuple(tensors):
+        if ".engram." in name:
+            tables[name] = tensors.pop(name)
     save_file(tensors, str(checkpoint / "model.safetensors"), metadata={"format": "pt"})
     weight_map = {name: "model.safetensors" for name in tensors}
     if tables:
@@ -86,6 +90,14 @@ def _write_tiny_checkpoint(directory: Path, reference) -> Path:
         json.dumps({"weight_map": weight_map})
     )
     return checkpoint
+
+
+def _calibration_ids(vocab_size):
+    generator = torch.Generator().manual_seed(5)
+    return [
+        torch.randint(0, vocab_size, (length,), generator=generator)
+        for length in (24, 40)
+    ]
 
 
 def _load(save_dir: Path):
@@ -116,6 +128,8 @@ def tiny_run(tmp_path_factory, official_module):
         official_module,
         tokenizer=tokenizer,
         vocab_size=len(tokenizer),
+        dim=256,
+        moe_inter_dim=256,
         engram_layer_ids=(2,),
         engram_num_embeddings=(256,),
         engram_max_ngram_size=2,
@@ -129,11 +143,7 @@ def tiny_run(tmp_path_factory, official_module):
     reference = reference_model.build_reference_model(
         checkpoint, tokenizer=tokenizer, max_seq_len=64
     )
-    generator = torch.Generator().manual_seed(5)
-    calibration_ids = [
-        torch.randint(0, reference.args.vocab_size, (length,), generator=generator)
-        for length in (24, 40)
-    ]
+    calibration_ids = _calibration_ids(reference.args.vocab_size)
     save_dir = directory / "out"
     forward_block = pipeline._forward_block
     stream = transforms.make_stream_rotation(reference.args.dim)
@@ -152,6 +162,7 @@ def tiny_run(tmp_path_factory, official_module):
 
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(pipeline, "_forward_block", check_first_block)
+        monkeypatch.setattr(checkpoint_export, "_COPY_BUFFER_BYTES", 1024)
         report = pipeline.run_pipeline(
             reference, calibration_ids, save_dir, pipeline.PipelineOptions(), tokenizer
         )
@@ -185,6 +196,10 @@ def test_reference_model_hydrates_from_the_checkpoint(
     )
     reference_model.offload_module(reference.model.layers[0])
     assert reference.model.layers[0].attn.wq_a.weight.device.type == "meta"
+    software = dataclasses.replace(reference, software_mxfp=True)
+    name = "layers.0.attn.wq_a.weight"
+    weight = reference_model.decode_checkpoint_tensor(software, name, "meta")
+    assert weight.is_meta and weight.dtype == torch.bfloat16
 
 
 @requires_official
@@ -217,9 +232,25 @@ def test_pipeline_writes_quantized_and_float_tensors_in_the_checkpoint_namespace
         "layers.2.engram.embed.scale"
     }
     assert tensors["layers.2.engram.wkv.weight"].dtype == torch.bfloat16
-    assert (save_dir / "engram.safetensors").read_bytes() == (
-        reference.checkpoint / "engram.safetensors"
-    ).read_bytes()
+    table_keys = {f"layers.2.engram.embed.{suffix}" for suffix in ("weight", "scale")}
+    index = json.loads((save_dir / "model.safetensors.index.json").read_text())
+    table_shard = index["weight_map"]["layers.2.engram.embed.weight"]
+    with (
+        safe_open(
+            reference.checkpoint / "engram.safetensors", framework="pt"
+        ) as source,
+        safe_open(save_dir / table_shard, framework="pt") as output,
+    ):
+        assert set(source.keys()) > table_keys
+        assert set(output.keys()) == table_keys
+        for key in table_keys:
+            torch.testing.assert_close(
+                output.get_tensor(key).view(torch.uint8),
+                source.get_tensor(key).view(torch.uint8),
+                atol=0,
+                rtol=0,
+            )
+    assert index["metadata"]["total_size"] == sum(t.nbytes for t in tensors.values())
     indices = torch.tensor([[[0, 255], [127, 0]]])
     table = reference.model.layers[2].engram.embed
     weights = tensors["layers.2.engram.embed.weight"].float()
@@ -288,6 +319,35 @@ def test_pipeline_reports_the_smoothing_results(tiny_run):
         assert all(0.0 <= alpha <= 1.0 for alpha in smoothed)
         assert 0.0 <= layer["attn_norm"]["alpha"] <= 1.0
         assert 0.0 <= layer["query_norm"]["beta"] <= 1.0
+
+
+@requires_official
+def test_pipeline_software_mxfp_matches_native_cpu(tiny_run, tmp_path):
+    native, native_dir, native_report = tiny_run
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(native_dir)
+    software = reference_model.build_reference_model(
+        native.checkpoint, tokenizer=tokenizer, max_seq_len=64, software_mxfp=True
+    )
+    report = pipeline.run_pipeline(
+        software,
+        _calibration_ids(native.args.vocab_size),
+        tmp_path,
+        pipeline.PipelineOptions(),
+        tokenizer,
+    )
+    assert report["options"]["software_mxfp"]
+    assert report["layers"] == native_report["layers"]
+    expected = _load(native_dir)
+    actual = _load(tmp_path)
+    assert actual.keys() == expected.keys()
+    for name in expected:
+        torch.testing.assert_close(
+            actual[name].view(torch.uint8),
+            expected[name].view(torch.uint8),
+            atol=0,
+            rtol=0,
+            msg=name,
+        )
 
 
 @requires_official

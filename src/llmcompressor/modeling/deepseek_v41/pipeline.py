@@ -22,16 +22,15 @@ between layers.
 
 import json
 import shutil
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from time import perf_counter
 
 import torch
+from loguru import logger
 from safetensors.torch import save_file
 
-from llmcompressor.entrypoints.model_free import (
-    find_bypass_shards,
-    merge_bypassed_shards,
-)
 from llmcompressor.modeling.deepseek_v41 import reference_model, smoothing, transforms
 from llmcompressor.modeling.deepseek_v41.export import (
     KEEP_DTYPE,
@@ -59,6 +58,15 @@ class LayerReport:
     expert_alpha: list[float | None] = field(default_factory=list)
     attn_norm: dict | None = None
     query_norm: dict | None = None
+
+
+@contextmanager
+def _time_stage(stage: str, device: torch.device):
+    started = perf_counter()
+    yield
+    if device.type == "npu":
+        torch.npu.synchronize(device)
+    logger.info("DeepSeek V4.1 {} finished in {:.2f}s", stage, perf_counter() - started)
 
 
 def _forward_block(
@@ -271,17 +279,19 @@ def run_pipeline(
     args = reference.args
     if not calibration_ids or any(ids.numel() == 0 for ids in calibration_ids):
         raise ValueError("calibration requires non-empty token sequences")
-    engram_shards = (
-        find_bypass_shards(reference.checkpoint, [r"\.engram\.embed\.(weight|scale)$"])
-        if args.engram_layer_ids
-        else None
-    )
     scope = QuantScope(expert_step=options.expert_step)
     writer = CheckpointWriter(save_dir)
+    device = torch.device(options.device)
     stream = transforms.make_stream_rotation(args.dim)
     query = transforms.make_query_rotation(args.q_lora_rank)
     inverse_stream = transforms.inverse(stream)
     reference.shared.device = options.device
+    logger.info(
+        "DeepSeek V4.1 calibration device={} software_mxfp={} layers={}",
+        device,
+        reference.software_mxfp,
+        args.n_layers,
+    )
 
     with torch.no_grad():
         embed = reference.model.embed
@@ -295,15 +305,22 @@ def run_pipeline(
 
     reports = []
     for block in reference.model.layers:
-        reference_model.hydrate_module(reference, block, options.device)
-        transforms.rotate_block(block, stream, query)
-        reports.append(
-            _smooth_block(
-                block, reference, states, engram_hashes, options, inverse_stream
+        layer = f"layer {block.layer_id + 1}/{args.n_layers}"
+        layer_started = perf_counter()
+        logger.info("DeepSeek V4.1 {} started", layer)
+        with _time_stage(f"{layer} hydrate", device):
+            reference_model.hydrate_module(reference, block, device)
+        with _time_stage(f"{layer} rotate", device):
+            transforms.rotate_block(block, stream, query)
+        with _time_stage(f"{layer} smooth", device):
+            reports.append(
+                _smooth_block(
+                    block, reference, states, engram_hashes, options, inverse_stream
+                )
             )
-        )
-        _write_block(block, block.layer_id, scope, writer)
-        with torch.no_grad():
+        with _time_stage(f"{layer} export", device):
+            _write_block(block, block.layer_id, scope, writer)
+        with _time_stage(f"{layer} forward", device), torch.no_grad():
             states = [
                 tuple(
                     tensor.to("cpu")
@@ -319,7 +336,10 @@ def run_pipeline(
                 )
                 for key, (hidden, pre_mix) in enumerate(states)
             ]
-        reference_model.offload_module(block)
+            reference_model.offload_module(block)
+        logger.info(
+            "DeepSeek V4.1 {} total {:.2f}s", layer, perf_counter() - layer_started
+        )
 
     _write_top_level(reference, writer, stream, args)
     if tokenizer is not None:
@@ -342,11 +362,18 @@ def run_pipeline(
         {"global_rotation": stream.to_dense().contiguous()},
         str(rotation_path),
     )
+    if args.engram_layer_ids:
+        logger.info("DeepSeek V4.1 Engram export started")
+        with _time_stage("Engram export", torch.device("cpu")):
+            writer.copy_engram_tables(
+                reference.checkpoint, reference.weight_map, args.engram_layer_ids
+            )
     writer.finish(model_config)
-    if engram_shards is not None:
-        merge_bypassed_shards(engram_shards, writer.save_dir, link_mode="copy")
 
-    report = {"options": asdict(options), "layers": [asdict(item) for item in reports]}
+    report = {
+        "options": {**asdict(options), "software_mxfp": reference.software_mxfp},
+        "layers": [asdict(item) for item in reports],
+    }
     (writer.save_dir / "calibration_report.json").write_text(
         json.dumps(report, indent=2) + "\n"
     )

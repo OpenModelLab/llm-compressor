@@ -19,7 +19,10 @@ export.
 """
 
 import json
+import os
 import re
+import shutil
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -52,6 +55,8 @@ INT8_TARGET = (
 )
 DEFAULT_SHARD_BYTES = 4 * 1024**3
 ROTATION_FILE = "optional/quarot.safetensors"
+_HEADER_LENGTH_BYTES = 8
+_COPY_BUFFER_BYTES = 8 * 1024**2
 # Parameters the reference keeps outside BF16: mixing coefficients in FP32 and
 # per-expert router biases in FP32. Names are relative to a block.
 KEEP_DTYPE = re.compile(r"(?:^|\.)(?:hc_|ffn\.gate\.bias)")
@@ -131,6 +136,55 @@ def quantized_state(
     }
 
 
+def _copy_tensor_shard(source: Path, destination: Path, names: list[str]) -> int:
+    """Copy safetensors tensor bytes without loading them into torch."""
+    with source.open("rb") as incoming:
+        header_length = int.from_bytes(incoming.read(_HEADER_LENGTH_BYTES), "little")
+        data_start = _HEADER_LENGTH_BYTES + header_length
+        data_size = os.fstat(incoming.fileno()).st_size - data_start
+        if data_size < 0:
+            raise ValueError(f"Invalid safetensors header length in {source}")
+        original = json.loads(incoming.read(header_length))
+        metadata = original.pop("__metadata__", None)
+
+        entries = {}
+        data_ranges = []
+        copied_bytes = 0
+        for name in names:
+            spec = original[name]
+            start, end = spec["data_offsets"]
+            if not 0 <= start <= end <= data_size:
+                raise ValueError(f"Invalid safetensors offsets for {name} in {source}")
+            entries[name] = {
+                **spec,
+                "data_offsets": [copied_bytes, copied_bytes + end - start],
+            }
+            copied_bytes += end - start
+            data_ranges.append((start, end))
+
+        if entries.keys() == original.keys():
+            shutil.copyfile(source, destination)
+            return copied_bytes
+
+        if metadata is not None:
+            entries["__metadata__"] = metadata
+        header = json.dumps(entries, separators=(",", ":")).encode("utf-8")
+        header += b" " * (-len(header) % _HEADER_LENGTH_BYTES)
+        with destination.open("xb") as outgoing:
+            outgoing.write(len(header).to_bytes(_HEADER_LENGTH_BYTES, "little"))
+            outgoing.write(header)
+            for start, end in data_ranges:
+                incoming.seek(data_start + start)
+                remaining = end - start
+                while remaining:
+                    chunk = incoming.read(min(_COPY_BUFFER_BYTES, remaining))
+                    if not chunk:
+                        raise EOFError(f"Truncated safetensors payload in {source}")
+                    outgoing.write(chunk)
+                    remaining -= len(chunk)
+    return copied_bytes
+
+
 class CheckpointWriter:
     """Accumulate tensors and write ``model-XXXXX-of-XXXXX.safetensors`` shards.
 
@@ -192,6 +246,22 @@ class CheckpointWriter:
             self.total_bytes += tensor.numel() * tensor.element_size()
         self._pending, self._pending_bytes = {}, 0
 
+    def copy_engram_tables(
+        self, checkpoint: Path, weight_map: dict[str, str], layer_ids: tuple[int, ...]
+    ) -> None:
+        """Emit only the table data and scales, even from mixed source shards."""
+        names_by_shard: dict[str, list[str]] = defaultdict(list)
+        for layer in layer_ids:
+            for suffix in ("weight", "scale"):
+                name = f"layers.{layer}.engram.embed.{suffix}"
+                names_by_shard[weight_map[name]].append(name)
+        for index, (shard, names) in enumerate(names_by_shard.items(), start=1):
+            filename = f"model-engram-{index:05d}.safetensors"
+            self.total_bytes += _copy_tensor_shard(
+                checkpoint / shard, self.save_dir / filename, names
+            )
+            self.weight_map.update(dict.fromkeys(names, filename))
+
     @classmethod
     def _shard_name(cls, index, total) -> str:
         return f"model-{index:05d}-of-{total}.safetensors"
@@ -206,7 +276,7 @@ class CheckpointWriter:
             (self.save_dir / old).rename(self.save_dir / new)
             renamed[old] = new
         self.weight_map = {
-            name: renamed[shard] for name, shard in self.weight_map.items()
+            name: renamed.get(shard, shard) for name, shard in self.weight_map.items()
         }
         (self.save_dir / "config.json").write_text(
             json.dumps(model_config, indent=2) + "\n"
