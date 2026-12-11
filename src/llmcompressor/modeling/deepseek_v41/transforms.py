@@ -37,7 +37,7 @@ What keeps the function unchanged, per part of the reference model:
 
 import torch
 
-from llmcompressor.modeling.deepseek_v41.rotation import (
+from llmcompressor.modifiers.transform.quarot.rotation import (
     HadamardRotation,
     make_hadamard_rotation,
 )

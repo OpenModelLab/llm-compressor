@@ -24,17 +24,17 @@ import types
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import numpy as np
 import torch
 from safetensors import safe_open
 
 from llmcompressor.entrypoints.model_free import MXFPDequantizer
+from llmcompressor.entrypoints.model_free.mxfp_dequantizer import (
+    dequantize_mxfp8_group_weight,
+)
 from llmcompressor.modeling.deepseek_v41 import reference_ops
 
 # Bare module names the reference ``model.py`` imports from its own directory.
 _REFERENCE_MODULES = ("engram", "vision")
-_SAFETENSORS_HEADER_BYTES = 8
-_SAFETENSORS_DTYPE_BYTES = {"F8_E4M3": 1, "F8_E8M0": 1, "BF16": 2, "F32": 4, "I32": 4}
 
 
 class CalibrationLinear(torch.nn.Linear):
@@ -61,86 +61,28 @@ class CalibrationLinear(torch.nn.Linear):
         )
 
 
-class _MmapTensor:
-    """Byte-level view of one safetensors tensor, indexed along its first axis."""
-
-    def __init__(self, checkpoint_dir: Path, weight_map: dict[str, str], name: str):
-        path = checkpoint_dir / weight_map[name]
-        with open(path, "rb") as file:
-            header_length = int.from_bytes(
-                file.read(_SAFETENSORS_HEADER_BYTES), "little"
-            )
-            header = json.loads(file.read(header_length).decode("utf-8"))
-        spec = header[name]
-        self.shape = tuple(spec["shape"])
-        row_bytes = (
-            int(np.prod(self.shape[1:])) * _SAFETENSORS_DTYPE_BYTES[spec["dtype"]]
-        )
-        start = _SAFETENSORS_HEADER_BYTES + header_length + spec["data_offsets"][0]
-        self._view = np.memmap(
-            path,
-            dtype=np.uint8,
-            mode="r",
-            offset=start,
-            shape=(self.shape[0], row_bytes),
-        )
-
-    def __getitem__(self, row_ids) -> np.ndarray:
-        return np.ascontiguousarray(self._view[row_ids])
-
-
 class LazyEngramTable(torch.nn.Module):
-    """Read and decode Engram table rows on demand from the official checkpoint.
+    """Read only the requested Engram rows, using the MXFP decoder on CPU."""
 
-    The table stays FP8 with one E8M0 scale per 32 values, exactly as stored.
-    Rows touched by a lookup are decoded to BF16 and cached; the cache is
-    cleared with :meth:`clear_cache` to bound host memory.
-    """
-
-    def __init__(self, checkpoint_dir: str | Path, tensor_name: str):
+    def __init__(self, checkpoint: Path, weight_map: dict[str, str], tensor_name: str):
         super().__init__()
-        weight_map = json.loads(
-            (Path(checkpoint_dir) / "model.safetensors.index.json").read_text()
-        )["weight_map"]
-        self._codes = _MmapTensor(
-            Path(checkpoint_dir), weight_map, f"{tensor_name}.weight"
-        )
-        self._scales = _MmapTensor(
-            Path(checkpoint_dir), weight_map, f"{tensor_name}.scale"
-        )
-        self.width = self._codes.shape[-1]
-        self.group = self.width // self._scales.shape[-1]
-        if self.group * self._scales.shape[-1] != self.width:
-            raise ValueError(
-                f"{tensor_name}: scale shape {self._scales.shape} "
-                f"does not tile width {self.width}"
-            )
-        self._cache: dict[int, torch.Tensor] = {}
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
-
-    def load_rows(self, row_ids: list[int]) -> torch.Tensor:
-        """Decode ``[len(row_ids), width]`` rows for unique row indices."""
-        codes = torch.from_numpy(self._codes[np.asarray(row_ids)]).reshape(
-            len(row_ids), -1, self.group
-        )
-        # E8M0 stores a biased exponent: the value is 2^(byte - 127).
-        scales = torch.from_numpy(self._scales[np.asarray(row_ids)]).reshape(
-            len(row_ids), -1, 1
-        )
-        decoded = codes.float() * torch.exp2(scales.float() - 127)
-        return decoded.reshape(len(row_ids), self.width).to(torch.bfloat16)
+        weight_key = f"{tensor_name}.weight"
+        scale_key = f"{tensor_name}.scale"
+        with safe_open(checkpoint / weight_map[weight_key], framework="pt") as file:
+            self.weight = file.get_slice(weight_key)
+        with safe_open(checkpoint / weight_map[scale_key], framework="pt") as file:
+            self.scale = file.get_slice(scale_key)
+        if self.weight.get_dtype() not in ("F8_E4M3", "F8_E4M3FN") or (
+            self.scale.get_dtype() != "F8_E8M0"
+        ):
+            raise ValueError(f"{tensor_name} must use E4M3 weights and E8M0 scales")
+        self.width = self.weight.get_shape()[-1]
 
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
-        unique, inverse = torch.unique(indices.reshape(-1), return_inverse=True)
-        rows = [int(row) for row in unique]
-        missing = [row for row in rows if row not in self._cache]
-        if missing:
-            for row, value in zip(missing, self.load_rows(missing)):
-                self._cache[row] = value
-        gathered = torch.stack([self._cache[row] for row in rows])
-        return gathered[inverse].reshape(*indices.shape, self.width)
+        unique, inverse = torch.unique(indices.cpu().reshape(-1), return_inverse=True)
+        rows = unique.tolist()
+        decoded = dequantize_mxfp8_group_weight(self.weight[rows], self.scale[rows])
+        return decoded[inverse].reshape(*indices.shape, self.width).to(indices.device)
 
 
 class _KeyedSharedRuntime:
@@ -260,14 +202,36 @@ def build_reference_model(
     module.ColumnParallelLinear = CalibrationLinear
     module.RowParallelLinear = CalibrationLinear
 
+    weight_map = json.loads((checkpoint / "model.safetensors.index.json").read_text())[
+        "weight_map"
+    ]
     config = json.loads((checkpoint / "inference" / "config.json").read_text())
+    table_keys = {
+        int(name.split(".")[1]): name
+        for name in weight_map
+        if name.startswith("layers.") and name.endswith(".engram.embed.weight")
+    }
+    layer_ids = config.get("engram_layer_ids") or sorted(table_keys)
+    if set(layer_ids) != table_keys.keys():
+        raise ValueError("Engram layer IDs do not match the checkpoint index")
+    rows = []
+    for layer_id in layer_ids:
+        key = table_keys[layer_id]
+        with safe_open(checkpoint / weight_map[key], framework="pt") as file:
+            rows.append(file.get_slice(key).get_shape()[0])
     config.update(
         dtype="bf16",
         expert_dtype=None,
         max_batch_size=max_batch_size,
         max_seq_len=max_seq_len,
+        engram_layer_ids=tuple(layer_ids),
+        engram_num_embeddings=tuple(rows),
     )
     args = module.ModelArgs(**config)
+    if args.engram_layer_ids and tokenizer is None:
+        raise ValueError(
+            "Engram calibration requires the source checkpoint's tokenizer"
+        )
 
     # The reference builds ``wo_a`` and some projections in BF16 regardless of
     # the default dtype, so the whole calibration model is built in BF16.
@@ -278,11 +242,14 @@ def build_reference_model(
             model = module.Transformer(args, tokenizer=tokenizer)
     finally:
         torch.set_default_dtype(previous_dtype)
+    if model.engram_layout is not None:
+        # The meta constructor cannot retain the token map, primes or multipliers.
+        with torch.device("cpu"):
+            model.engram_hash = module.NgramHashState(
+                args, model.engram_layout, tokenizer
+            )
     _materialize_buffers(model, module, args)
 
-    weight_map = json.loads((checkpoint / "model.safetensors.index.json").read_text())[
-        "weight_map"
-    ]
     reference = ReferenceModel(
         module=module,
         args=args,
@@ -294,7 +261,7 @@ def build_reference_model(
     _pin_index_builders(module)
     for layer_id in args.engram_layer_ids:
         model.layers[layer_id].engram.embed = LazyEngramTable(
-            checkpoint, f"layers.{layer_id}.engram.embed"
+            checkpoint, weight_map, f"layers.{layer_id}.engram.embed"
         )
     return reference
 
@@ -324,7 +291,10 @@ def _materialize_buffers(
         if callable(clear):
             clear()
 
+    engram_hash = getattr(model, "engram_hash", None)
     for sub in model.modules():
+        if sub is engram_hash:
+            continue
         for name, buffer in list(sub.named_buffers(recurse=False)):
             if name == "freqs_cis":
                 compressed = getattr(sub, "compress_ratio", 0)
@@ -454,15 +424,11 @@ def offload_module(module: torch.nn.Module) -> None:
             ),
         )
     _move_buffers(module, "cpu")
-    for sub in module.modules():
-        if isinstance(sub, LazyEngramTable):
-            sub.clear_cache()
 
 
 def embed_tokens(
     reference: ReferenceModel,
     input_ids: torch.Tensor,
-    device: str | torch.device = "cpu",
 ):
     """Expand token embeddings into the ``hc_mult`` residual copies.
 
@@ -470,10 +436,8 @@ def embed_tokens(
     the first block consumes.
     """
     embed = reference.model.embed
-    hydrate_module(reference, embed, device)
     # One unpadded sequence of shape ``[seq]`` per sample.
-    hidden = embed(input_ids.reshape(1, -1).to(device))
-    offload_module(embed)
+    hidden = embed(input_ids.reshape(1, -1).to(embed.weight.device))
     hidden = hidden.unsqueeze(2).repeat(1, 1, reference.args.hc_mult, 1)
     pre_mix = hidden.new_zeros(
         hidden.size(0), hidden.size(1), reference.args.hc_mult, dtype=torch.float32

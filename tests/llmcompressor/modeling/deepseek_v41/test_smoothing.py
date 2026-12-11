@@ -60,6 +60,26 @@ def test_up_down_search_lowers_the_int4_reconstruction_error():
     assert losses[ALPHA_GRID.index(alpha)] < losses[0]
 
 
+def test_up_down_search_scores_the_fixed_swiglu_clamp():
+    up = torch.tensor([[0.25, 8.0], [-0.5, -12.0], [1.0, 5.0]])
+    limit = 10.0
+    gate = torch.tensor([[0.25], [0.5], [0.75]])
+    activations = up.clamp(-limit, limit) * gate
+    weight = torch.tensor([[0.75, -0.125], [-0.25, 1.0]])
+    _, losses = smoothing.search_up_down_alpha(
+        activations, weight, 2, up_outputs=up, swiglu_limit=limit
+    )
+    scale = activations.abs().mean(dim=0)
+    scaled = (up / scale).clamp(-limit, limit) * gate
+    expected = (
+        smoothing.smooth_search._row_int8(scaled)
+        @ smoothing._int4_fake_quant(weight * scale, 2).T
+    )
+    golden = activations @ weight.T
+    loss = (expected - golden).square().mean().sqrt() / golden.square().mean().sqrt()
+    assert abs(losses[-1] - loss.item()) < 1e-6
+
+
 def test_up_down_smoothing_without_tokens_is_skipped():
     w3 = torch.nn.Linear(8, 4, bias=False)
     w2 = torch.nn.Linear(4, 8, bias=False)

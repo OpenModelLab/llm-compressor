@@ -9,12 +9,12 @@ official MXFP release, following the msModelSlim
 ``DeepSeek-V4.1-Flash-1017-w4a8`` recipe:
 
 * offline QuaRot of the residual stream (hyper-connection mixing included);
-* ``up-down`` smoothing of every routed expert, searched with the deployed
-  INT4/INT8 quantizers (FlexAWQ-SSZ);
+* ``up-down`` smoothing of experts reached by calibration tokens, searched with
+  the deployed clamp and INT4/INT8 quantizers (FlexAWQ-SSZ);
 * ``norm-linear`` smoothing of ``attn_norm`` and ``attn.q_norm``;
 * routed experts INT4 (SSZ) with dynamic INT8 activations, ``attn.wq_b``,
   ``attn.indexer.wq_b`` and the shared experts INT8 with dynamic INT8
-  activations; everything else stays in BF16.
+  activations. Routed INT4 codes are stored one per byte.
 
 The forward model is the reference implementation in the checkpoint's
 ``inference/`` folder (``transformers`` has no ``deepseek_v41`` model). One
@@ -26,9 +26,9 @@ checkpoint's chat template, for example the science/code profiles of the
 GLM-5.3-Flash calibration set (``text_quick_192.jsonl``). Image content is not
 supported yet.
 
-The output also carries ``optional/quarot.safetensors`` (the global rotation
-the serving runtime needs for the Engram gate), unrotated draft copies of the
-embedding and head, and ``calibration_report.json``.
+The output includes tokenizer files, the original Engram table shards,
+``optional/quarot.safetensors``, unrotated draft copies of the embedding and head,
+and ``calibration_report.json``.
 
 Example::
 
@@ -43,7 +43,6 @@ import argparse
 import json
 from pathlib import Path
 
-import torch
 from transformers import AutoTokenizer
 
 from llmcompressor.modeling.deepseek_v41 import pipeline, reference_model
@@ -61,7 +60,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--save-dir",
         required=True,
-        help="output directory; must not already hold a checkpoint",
+        help="output directory, empty or absent",
     )
     parser.add_argument(
         "--calibration-data",
@@ -86,11 +85,6 @@ def parse_args() -> argparse.Namespace:
         help="device that holds one decoder layer at a time",
     )
     parser.add_argument(
-        "--expert-format",
-        choices=("int-quantized", "pack-quantized"),
-        default="int-quantized",
-    )
-    parser.add_argument(
         "--expert-step",
         type=int,
         default=50,
@@ -108,35 +102,25 @@ def parse_args() -> argparse.Namespace:
         default=8192,
         help="rows per norm used by the search",
     )
-    parser.add_argument("--shard-bytes", type=int, default=4 * 1024**3)
-    parser.add_argument(
-        "--engram-mode",
-        choices=("copy", "skip"),
-        default="copy",
-        help="copy the Engram tables into the output",
-    )
-    parser.add_argument(
-        "--no-rotate", action="store_true", help="ablation: skip QuaRot"
-    )
-    parser.add_argument(
-        "--no-smooth-experts", action="store_true", help="ablation: skip FlexAWQ-SSZ"
-    )
-    parser.add_argument(
-        "--no-smooth-norms", action="store_true", help="ablation: skip FlexSmoothQuant"
-    )
     parser.add_argument(
         "--trust-remote-code",
         action="store_true",
         help="passed to the tokenizer loader",
     )
     args = parser.parse_args()
+    if any(
+        value is not None and value <= 0
+        for value in (
+            args.num_samples,
+            args.max_seq_length,
+            args.expert_step,
+            args.search_step,
+            args.search_tokens,
+        )
+    ):
+        parser.error("sample, sequence length and search budgets must be positive")
     if Path(args.save_dir).exists() and any(Path(args.save_dir).iterdir()):
         raise SystemExit(f"--save-dir must be empty or absent, got {args.save_dir}")
-    if args.no_rotate and not (args.no_smooth_experts and args.no_smooth_norms):
-        # The smoothing searches were tuned for a rotated stream.
-        raise SystemExit(
-            "--no-rotate requires --no-smooth-experts and --no-smooth-norms"
-        )
     return args
 
 
@@ -162,14 +146,9 @@ def main() -> None:
 
     options = pipeline.PipelineOptions(
         device=args.device,
-        rotate=not args.no_rotate,
-        smooth_experts=not args.no_smooth_experts,
-        smooth_norms=not args.no_smooth_norms,
-        expert_format=args.expert_format,
         expert_step=args.expert_step,
         search_step=args.search_step,
         search_tokens=args.search_tokens,
-        engram_mode=args.engram_mode,
     )
     report = pipeline.run_pipeline(
         reference, calibration_ids, args.save_dir, options, tokenizer=tokenizer
@@ -197,7 +176,6 @@ def main() -> None:
             indent=2,
         )
     )
-    torch.npu.empty_cache() if args.device.startswith("npu") else None
 
 
 if __name__ == "__main__":

@@ -19,8 +19,11 @@ import pytest
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
 
-from llmcompressor.modeling.deepseek_v41 import pipeline, reference_model
+from llmcompressor.modeling.deepseek_v41 import pipeline, reference_model, transforms
 
 from .conftest import OFFICIAL_INFERENCE_DIR, requires_official
 
@@ -42,7 +45,19 @@ def _write_tiny_checkpoint(directory: Path, reference) -> Path:
     )
 
     tensors = {}
+    tables = {}
     for name, parameter in reference.model.named_parameters():
+        if ".engram.embed." in name:
+            if name.endswith(".weight"):
+                values = torch.linspace(-2, 2, parameter.numel()).reshape(
+                    parameter.shape
+                )
+                tables[name] = values.to(torch.float8_e4m3fn)
+            else:
+                tables[name] = torch.full(parameter.shape, 128, dtype=torch.uint8).view(
+                    torch.float8_e8m0fnu
+                )
+            continue
         value = parameter.detach().to(torch.bfloat16)
         is_linear = (
             name.endswith(".weight")
@@ -64,6 +79,9 @@ def _write_tiny_checkpoint(directory: Path, reference) -> Path:
             tensors[name] = value
     save_file(tensors, str(checkpoint / "model.safetensors"), metadata={"format": "pt"})
     weight_map = {name: "model.safetensors" for name in tensors}
+    if tables:
+        save_file(tables, checkpoint / "engram.safetensors", metadata={"format": "pt"})
+        weight_map.update(dict.fromkeys(tables, "engram.safetensors"))
     (checkpoint / "model.safetensors.index.json").write_text(
         json.dumps({"weight_map": weight_map})
     )
@@ -87,18 +105,56 @@ def tiny_run(tmp_path_factory, official_module):
     from .conftest import make_reference
 
     directory = tmp_path_factory.mktemp("dsv41_pipeline")
-    source = make_reference(official_module)
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(
+            WordLevel({str(i): i for i in range(256)}, unk_token="0")
+        ),
+        unk_token="0",
+        chat_template="{{ messages[0]['content'] }}",
+    )
+    source = make_reference(
+        official_module,
+        tokenizer=tokenizer,
+        vocab_size=len(tokenizer),
+        engram_layer_ids=(2,),
+        engram_num_embeddings=(256,),
+        engram_max_ngram_size=2,
+        engram_vocab_size=19,
+        engram_n_heads=2,
+        engram_head_dim=32,
+        engram_compressed_vocab_size=len(tokenizer),
+        swiglu_limit=0.1,
+    )
     checkpoint = _write_tiny_checkpoint(directory, source)
-    reference = reference_model.build_reference_model(checkpoint, max_seq_len=64)
+    reference = reference_model.build_reference_model(
+        checkpoint, tokenizer=tokenizer, max_seq_len=64
+    )
     generator = torch.Generator().manual_seed(5)
     calibration_ids = [
         torch.randint(0, reference.args.vocab_size, (length,), generator=generator)
         for length in (24, 40)
     ]
     save_dir = directory / "out"
-    report = pipeline.run_pipeline(
-        reference, calibration_ids, save_dir, pipeline.PipelineOptions(device="cpu")
-    )
+    forward_block = pipeline._forward_block
+    stream = transforms.make_stream_rotation(reference.args.dim)
+    with safe_open(checkpoint / "model.safetensors", framework="pt") as shard:
+        rotated_embed = transforms.rotate_embedding(
+            shard.get_tensor("embed.weight"), stream
+        )
+
+    def check_first_block(reference, block, hidden, pre_mix, key, hashes, inverse):
+        if block.layer_id == 0:
+            torch.testing.assert_close(
+                hidden[0, :, 0], rotated_embed[calibration_ids[key]]
+            )
+            assert hashes[key].shape[:2] == (1, calibration_ids[key].numel())
+        return forward_block(reference, block, hidden, pre_mix, key, hashes, inverse)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(pipeline, "_forward_block", check_first_block)
+        report = pipeline.run_pipeline(
+            reference, calibration_ids, save_dir, pipeline.PipelineOptions(), tokenizer
+        )
     return reference, save_dir, report
 
 
@@ -157,7 +213,17 @@ def test_pipeline_writes_quantized_and_float_tensors_in_the_checkpoint_namespace
     assert tensors["layers.1.hc_attn_fn"].dtype == torch.float32
     assert tensors["layers.1.attn.attn_sink"].dtype == torch.float32
     assert "layers.1.attn_norm.weight" in tensors
-    assert not any(name.endswith(".scale") for name in tensors)
+    assert {name for name in tensors if name.endswith(".scale")} == {
+        "layers.2.engram.embed.scale"
+    }
+    assert tensors["layers.2.engram.wkv.weight"].dtype == torch.bfloat16
+    assert (save_dir / "engram.safetensors").read_bytes() == (
+        reference.checkpoint / "engram.safetensors"
+    ).read_bytes()
+    indices = torch.tensor([[[0, 255], [127, 0]]])
+    table = reference.model.layers[2].engram.embed
+    weights = tensors["layers.2.engram.embed.weight"].float()
+    torch.testing.assert_close(table(indices), (2 * weights[indices]).bfloat16())
 
 
 @requires_official
@@ -184,15 +250,27 @@ def test_pipeline_exports_rotation_and_draft_copies(tiny_run):
         == tensors["head.weight"].shape
     )
     assert not torch.equal(tensors["mtp.0.embed.weight"], tensors["embed.weight"])
-    assert "norm.weight" not in tensors
+    torch.testing.assert_close(
+        tensors["norm.weight"], torch.ones_like(tensors["norm.weight"])
+    )
 
     quantization = config["quantization_config"]
     assert quantization["quant_method"] == "compressed-tensors"
     assert quantization["format"] == "int-quantized"
+    assert quantization["optional"]["quarot"]["rotation_map"]["global_rotation"] == (
+        "optional/quarot.safetensors"
+    )
     assert set(quantization["config_groups"]) == {"routed_experts", "w8a8"}
     assert quantization["config_groups"]["routed_experts"]["weights"]["num_bits"] == 4
     assert quantization["config_groups"]["w8a8"]["weights"]["num_bits"] == 8
     assert config["model_type"] == "deepseek_v41"
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(save_dir)
+    assert (
+        tokenizer.apply_chat_template(
+            [{"role": "user", "content": "17"}], tokenize=False
+        )
+        == "17"
+    )
 
 
 @requires_official
@@ -213,26 +291,9 @@ def test_pipeline_reports_the_smoothing_results(tiny_run):
 
 
 @requires_official
-def test_pipeline_can_skip_rotation_and_smoothing(tmp_path_factory, official_module):
-    from .conftest import make_reference
-
-    directory = tmp_path_factory.mktemp("dsv41_plain")
-    checkpoint = _write_tiny_checkpoint(directory, make_reference(official_module))
-    reference = reference_model.build_reference_model(checkpoint)
-    save_dir = directory / "out"
-    options = pipeline.PipelineOptions(
-        device="cpu", rotate=False, smooth_experts=False, smooth_norms=False
-    )
-
-    report = pipeline.run_pipeline(reference, [torch.arange(8)], save_dir, options)
-
-    assert report["layers"] == []
-    assert not (save_dir / "optional").exists()
-    assert "engram_rotation_config" not in json.loads(
-        (save_dir / "config.json").read_text()
-    )
-    tensors = _load(save_dir)
-    # Without rotation the draft shares the backbone embedding and head values.
-    assert torch.equal(tensors["mtp.0.embed.weight"], tensors["embed.weight"])
+def test_pipeline_refuses_to_overwrite_completed_checkpoint(tiny_run):
+    reference, save_dir, _ = tiny_run
     with pytest.raises(FileExistsError):
-        pipeline.run_pipeline(reference, [torch.arange(8)], save_dir, options)
+        pipeline.run_pipeline(
+            reference, [torch.arange(8)], save_dir, pipeline.PipelineOptions()
+        )

@@ -21,16 +21,21 @@ between layers.
 """
 
 import json
+import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import torch
-from safetensors import safe_open
 from safetensors.torch import save_file
 
+from llmcompressor.entrypoints.model_free import (
+    find_bypass_shards,
+    merge_bypassed_shards,
+)
 from llmcompressor.modeling.deepseek_v41 import reference_model, smoothing, transforms
 from llmcompressor.modeling.deepseek_v41.export import (
     KEEP_DTYPE,
+    ROTATION_FILE,
     CheckpointWriter,
     QuantScope,
 )
@@ -39,17 +44,12 @@ from llmcompressor.modeling.deepseek_v41.reference_model import ReferenceModel
 
 @dataclass
 class PipelineOptions:
-    """What the driver applies and how it stores the result."""
+    """Calibration device and search budget."""
 
     device: str = "cpu"
-    rotate: bool = True
-    smooth_experts: bool = True
-    smooth_norms: bool = True
-    expert_format: str = "int-quantized"
     expert_step: int = 50
     search_step: int = 10
     search_tokens: int = 8192
-    engram_mode: str = "copy"
 
 
 @dataclass
@@ -72,21 +72,17 @@ def _forward_block(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run one block for one sample, applying its Engram layer first.
 
-    ``inverse_stream`` is ``None`` for an unrotated model; otherwise the Engram
-    gate is evaluated in the original basis.
+    The Engram gate is evaluated in the original basis.
     """
     reference.shared.key = key
     try:
         if block.engram is not None:
-            hashes = engram_hashes[:, :, block.engram.layer_hash_index, :].to(
+            hashes = engram_hashes[key][:, :, block.engram.layer_hash_index, :].to(
                 hidden.device
             )
-            if inverse_stream is None:
-                hidden = block.engram(hidden, hashes, None)
-            else:
-                hidden = transforms.engram_forward(
-                    block.engram, hidden, hashes, inverse_stream
-                )
+            hidden = transforms.engram_forward(
+                block.engram, hidden, hashes, inverse_stream
+            )
         return block(hidden, 0, pre_mix, None)
     finally:
         # The block has finished reading and writing the caches it shares with
@@ -116,71 +112,71 @@ def _smooth_block(
 ):
     """Collect activations on the block and apply both smoothings."""
     experts = [expert for expert in block.ffn.experts if expert is not None]
-    recorders: list[tuple] = []
-    if options.smooth_experts:
-        recorders += [
-            (smoothing.ActivationRecorder(), expert.w2, None) for expert in experts
-        ]
-    if options.smooth_norms:
-        recorders += [
-            (smoothing.ActivationRecorder(), block.attn.wq_a, "attn_norm"),
-            (smoothing.ActivationRecorder(), block.attn.wq_b, "query_norm"),
-        ]
-    handles = [
-        module.register_forward_pre_hook(recorder) for recorder, module, _ in recorders
+    attn = block.attn
+    attn_recorder, query_recorder = (
+        smoothing.ActivationRecorder(),
+        smoothing.ActivationRecorder(),
+    )
+    expert_inputs = [smoothing.ActivationRecorder() for _ in experts]
+    expert_ups = [
+        smoothing.ActivationRecorder() if expert.swiglu_limit > 0 else None
+        for expert in experts
     ]
-    with torch.no_grad():
-        for key, (hidden, pre_mix) in enumerate(states):
-            _forward_block(
-                reference,
-                block,
-                hidden.to(options.device),
-                pre_mix.to(options.device),
-                key,
-                engram_hashes,
-                inverse_stream,
-            )
-    for handle in handles:
-        handle.remove()
+    handles = [
+        attn.wq_a.register_forward_pre_hook(attn_recorder),
+        attn.wq_b.register_forward_pre_hook(query_recorder),
+    ]
+    for expert, recorder, up_recorder in zip(experts, expert_inputs, expert_ups):
+        handles.append(expert.w2.register_forward_pre_hook(recorder))
+        if up_recorder is not None:
+            handles.append(expert.w3.register_forward_hook(up_recorder.record_output))
+    try:
+        with torch.no_grad():
+            for key, (hidden, pre_mix) in enumerate(states):
+                _forward_block(
+                    reference,
+                    block,
+                    hidden.to(options.device),
+                    pre_mix.to(options.device),
+                    key,
+                    engram_hashes,
+                    inverse_stream,
+                )
+    finally:
+        for handle in handles:
+            handle.remove()
 
     report = LayerReport(layer=block.layer_id, experts_smoothed=0)
-    if options.smooth_experts:
-        for (recorder, _, _), expert in zip(recorders[: len(experts)], experts):
-            result = smoothing.smooth_up_down(
-                expert.w3,
-                expert.w2,
-                recorder.concatenated(),
-                search_step=options.search_step,
-            )
-            report.expert_alpha.append(result["alpha"])
-            report.experts_smoothed += result["alpha"] is not None
-    if options.smooth_norms:
-        attn = block.attn
-        attn_recorder = next(
-            recorder for recorder, _, kind in recorders if kind == "attn_norm"
+    for expert, recorder, up_recorder in zip(experts, expert_inputs, expert_ups):
+        result = smoothing.smooth_up_down(
+            expert.w3,
+            expert.w2,
+            recorder.concatenated(),
+            search_step=options.search_step,
+            up_outputs=up_recorder.concatenated() if up_recorder is not None else None,
+            swiglu_limit=expert.swiglu_limit,
         )
-        report.attn_norm = _summarise(
-            smoothing.smooth_norm_linear(
-                block.attn_norm,
-                _norm_consumers(attn),
-                attn_recorder.concatenated(),
-                search_tokens=options.search_tokens,
-            )
+        report.expert_alpha.append(result["alpha"])
+        report.experts_smoothed += result["alpha"] is not None
+    report.attn_norm = _summarise(
+        smoothing.smooth_norm_linear(
+            block.attn_norm,
+            _norm_consumers(attn),
+            attn_recorder.concatenated(),
+            search_tokens=options.search_tokens,
         )
-        query_recorder = next(
-            recorder for recorder, _, kind in recorders if kind == "query_norm"
+    )
+    query_consumers = [attn.wq_b] + (
+        [attn.indexer.wq_b] if attn.indexer is not None else []
+    )
+    report.query_norm = _summarise(
+        smoothing.smooth_norm_linear(
+            attn.q_norm,
+            query_consumers,
+            query_recorder.concatenated(),
+            search_tokens=options.search_tokens,
         )
-        query_consumers = [attn.wq_b] + (
-            [attn.indexer.wq_b] if attn.indexer is not None else []
-        )
-        report.query_norm = _summarise(
-            smoothing.smooth_norm_linear(
-                attn.q_norm,
-                query_consumers,
-                query_recorder.concatenated(),
-                search_tokens=options.search_tokens,
-            )
-        )
+    )
     return report
 
 
@@ -197,7 +193,11 @@ def _write_block(
         module_name = full[: -len(".weight")]
         if name.endswith(".weight") and scope.scheme_for(module_name) is not None:
             writer.add_module(scope, module_name, parameter, dtype=torch.bfloat16)
-        elif KEEP_DTYPE.search(name) or name.endswith("attn_sink"):
+        elif (
+            not parameter.is_floating_point()
+            or KEEP_DTYPE.search(name)
+            or name.endswith("attn_sink")
+        ):
             # Mixing coefficients and router biases keep the reference's FP32.
             writer.add(full, parameter)
         else:
@@ -208,7 +208,6 @@ def _write_block(
 def _write_top_level(
     reference: ReferenceModel,
     writer: CheckpointWriter,
-    options: PipelineOptions,
     stream,
     args,
 ) -> None:
@@ -220,30 +219,30 @@ def _write_top_level(
     loader reads when the checkpoint carries a rotation.
     """
     last_draft = f"mtp.{args.n_mtp_layers - 1}"
-    rotate = options.rotate
     written: set[str] = set()
     for name in reference.weight_map:
         if name.startswith("layers.") or name.endswith(".scale") or name in written:
             continue
-        tensor = reference_model.decode_checkpoint_tensor(reference, name).to(
-            torch.bfloat16
-        )
+        tensor = reference_model.decode_checkpoint_tensor(reference, name)
+        if tensor.is_floating_point() and not KEEP_DTYPE.search(name):
+            tensor = tensor.to(torch.bfloat16)
         if name == "norm.weight":
-            continue
-        if name == "embed.weight":
-            writer.add("mtp.0.embed.weight", tensor)
-            if rotate:
-                tensor = transforms.rotate_embedding(tensor, stream)
+            tensor = torch.ones_like(tensor)
+        elif name == "embed.weight":
+            if args.n_mtp_layers and "mtp.0.embed.weight" not in reference.weight_map:
+                writer.add("mtp.0.embed.weight", tensor)
+            tensor = transforms.rotate_embedding(tensor, stream)
         elif name == "head.weight":
-            writer.add(f"{last_draft}.head.weight", tensor)
-            if rotate:
-                gain = reference_model.decode_checkpoint_tensor(
-                    reference, "norm.weight"
-                )
-                tensor = transforms.rotate_head(tensor, gain, stream)
-        elif rotate and name == "mtp.0.main_proj.weight":
+            if (
+                args.n_mtp_layers
+                and f"{last_draft}.head.weight" not in reference.weight_map
+            ):
+                writer.add(f"{last_draft}.head.weight", tensor)
+            gain = reference_model.decode_checkpoint_tensor(reference, "norm.weight")
+            tensor = transforms.rotate_head(tensor, gain, stream).to(tensor.dtype)
+        elif name == "mtp.0.main_proj.weight":
             tensor = transforms.rotate_main_proj(tensor, stream)
-        elif rotate and name == "aligner.w2.weight":
+        elif name == "aligner.w2.weight":
             bias_name = "aligner.w2.bias"
             bias = None
             if bias_name in reference.weight_map:
@@ -256,21 +255,9 @@ def _write_top_level(
             )
             if rotated_bias is not None:
                 writer.add(bias_name, rotated_bias)
-        elif rotate and name.startswith("image_"):
+        elif name.startswith("image_"):
             tensor = transforms.right_rotate(tensor, stream)
         writer.add(name, tensor)
-
-
-def _copy_engram_tables(reference: ReferenceModel, writer: CheckpointWriter) -> None:
-    for layer_id in reference.args.engram_layer_ids:
-        for suffix in ("weight", "scale"):
-            name = f"layers.{layer_id}.engram.embed.{suffix}"
-            with safe_open(
-                reference.checkpoint / reference.weight_map[name],
-                framework="pt",
-                device="cpu",
-            ) as file:
-                writer.add(name, file.get_tensor(name))
 
 
 def run_pipeline(
@@ -282,32 +269,39 @@ def run_pipeline(
 ) -> dict:
     """Produce a W4A8/W8A8 compressed-tensors checkpoint from the official weights."""
     args = reference.args
-    scope = QuantScope(
-        expert_format=options.expert_format, expert_step=options.expert_step
+    if not calibration_ids or any(ids.numel() == 0 for ids in calibration_ids):
+        raise ValueError("calibration requires non-empty token sequences")
+    engram_shards = (
+        find_bypass_shards(reference.checkpoint, [r"\.engram\.embed\.(weight|scale)$"])
+        if args.engram_layer_ids
+        else None
     )
+    scope = QuantScope(expert_step=options.expert_step)
     writer = CheckpointWriter(save_dir)
     stream = transforms.make_stream_rotation(args.dim)
     query = transforms.make_query_rotation(args.q_lora_rank)
-    inverse_stream = transforms.inverse(stream) if options.rotate else None
+    inverse_stream = transforms.inverse(stream)
     reference.shared.device = options.device
-    rotation_config = dict(transforms.ROTATION_CONFIG) if options.rotate else None
 
-    states = [
-        reference_model.embed_tokens(reference, ids, "cpu") for ids in calibration_ids
-    ]
-    engram_hashes = _engram_hashes(reference, calibration_ids, tokenizer)
+    with torch.no_grad():
+        embed = reference.model.embed
+        reference_model.hydrate_module(reference, embed, "cpu")
+        embed.weight.copy_(transforms.rotate_embedding(embed.weight, stream))
+        states = [
+            reference_model.embed_tokens(reference, ids) for ids in calibration_ids
+        ]
+        reference_model.offload_module(embed)
+    engram_hashes = _engram_hashes(reference, calibration_ids)
 
     reports = []
     for block in reference.model.layers:
         reference_model.hydrate_module(reference, block, options.device)
-        if options.rotate:
-            transforms.rotate_block(block, stream, query)
-        if options.smooth_experts or options.smooth_norms:
-            reports.append(
-                _smooth_block(
-                    block, reference, states, engram_hashes, options, inverse_stream
-                )
+        transforms.rotate_block(block, stream, query)
+        reports.append(
+            _smooth_block(
+                block, reference, states, engram_hashes, options, inverse_stream
             )
+        )
         _write_block(block, block.layer_id, scope, writer)
         with torch.no_grad():
             states = [
@@ -327,21 +321,30 @@ def run_pipeline(
             ]
         reference_model.offload_module(block)
 
-    _write_top_level(reference, writer, options, stream, args)
-    if options.engram_mode == "copy":
-        _copy_engram_tables(reference, writer)
+    _write_top_level(reference, writer, stream, args)
+    if tokenizer is not None:
+        tokenizer.save_pretrained(writer.save_dir)
+    for name in (
+        "generation_config.json",
+        "processor_config.json",
+        "preprocessor_config.json",
+    ):
+        source = reference.checkpoint / name
+        if source.is_file():
+            shutil.copyfile(source, writer.save_dir / name)
 
     model_config = json.loads((reference.checkpoint / "config.json").read_text())
     model_config["quantization_config"] = scope.quantization_config()
-    if rotation_config is not None:
-        model_config["engram_rotation_config"] = rotation_config
-        optional = writer.save_dir / "optional"
-        optional.mkdir(exist_ok=True)
-        save_file(
-            {"global_rotation": stream.to_dense().contiguous()},
-            str(optional / "quarot.safetensors"),
-        )
+    model_config["engram_rotation_config"] = dict(transforms.ROTATION_CONFIG)
+    rotation_path = writer.save_dir / ROTATION_FILE
+    rotation_path.parent.mkdir()
+    save_file(
+        {"global_rotation": stream.to_dense().contiguous()},
+        str(rotation_path),
+    )
     writer.finish(model_config)
+    if engram_shards is not None:
+        merge_bypassed_shards(engram_shards, writer.save_dir, link_mode="copy")
 
     report = {"options": asdict(options), "layers": [asdict(item) for item in reports]}
     (writer.save_dir / "calibration_report.json").write_text(
@@ -350,18 +353,12 @@ def run_pipeline(
     return report
 
 
-def _engram_hashes(
-    reference: ReferenceModel, calibration_ids: list[torch.Tensor], tokenizer
-):
+def _engram_hashes(reference: ReferenceModel, calibration_ids: list[torch.Tensor]):
     """The n-gram hash ids of every sample, or ``None`` when the model has no Engram."""
     if reference.model.engram_layout is None:
         return None
-    if reference.model.engram_hash is None:
-        reference.model.engram_hash = reference.module.NgramHashState(
-            reference.args, reference.model.engram_layout, tokenizer
-        )
     with torch.no_grad():
         return [
-            reference.model.engram_hash(ids.unsqueeze(0), 0, None)[0]
+            reference.model.engram_hash(ids.unsqueeze(0), 0, None)
             for ids in calibration_ids
         ]

@@ -5,8 +5,8 @@
 """Activation-aware channel smoothing for the DeepSeek-V4.1-Flash W4A8 recipe.
 
 Both smoothings rescale an intermediate channel ``j`` by ``s_j`` and undo it in
-the consumer, which leaves the float output unchanged. They differ in what sits
-on either side of the channel:
+the consumer. The expert search accounts for the fixed SwiGLU clamp between
+the two projections.
 
 * ``up-down`` (``w3 -> w2`` of an expert): ``w3``'s output ``j`` is divided by
   ``s_j`` and ``w2``'s input ``j`` is multiplied by ``s_j``. The scale is
@@ -30,8 +30,8 @@ import math
 import torch
 from compressed_tensors.quantization import QuantizationArgs
 
-from llmcompressor.modeling.deepseek_v41 import smooth_search
 from llmcompressor.modifiers.quantization.ssz.observer import _ssz_qparams
+from llmcompressor.modifiers.transform.flex_smooth import search as smooth_search
 
 INT4_PER_CHANNEL = QuantizationArgs(
     num_bits=4, type="int", strategy="channel", symmetric=True, dynamic=False
@@ -52,7 +52,13 @@ class ActivationRecorder:
             raise TypeError(
                 f"{type(module).__name__} takes its activation as a keyword only"
             )
-        self.values.append(args[0].detach().float().cpu())
+        self.record(args[0])
+
+    def record(self, value: torch.Tensor) -> None:
+        self.values.append(value.detach().cpu())
+
+    def record_output(self, _module, _args, output: torch.Tensor) -> None:
+        self.record(output)
 
     def concatenated(self) -> torch.Tensor:
         """All recorded inputs as one ``[tokens, channels]`` matrix.
@@ -83,23 +89,42 @@ def _int4_fake_quant(weight: torch.Tensor, step: int) -> torch.Tensor:
 
 
 def search_up_down_alpha(
-    activations: torch.Tensor, weight: torch.Tensor, step: int
+    activations: torch.Tensor,
+    weight: torch.Tensor,
+    step: int,
+    *,
+    up_outputs: torch.Tensor | None = None,
+    swiglu_limit: float = 0.0,
 ) -> tuple[float, list[float]]:
     """Search ``alpha`` for the ``w2`` input ``activations`` and the ``w2`` ``weight``.
 
-    The candidate scale is ``max|act|^alpha``; the error is the relative RMSE of
-    ``Q8(act / s) Q4(weight s)ᵀ`` against ``act weightᵀ``.
+    Evaluate the deployed scale and clamp against the original float output.
     """
-    amax = activations.abs().amax(dim=0, keepdim=True)
+    magnitude = activations.abs().mean(dim=0)
+    if swiglu_limit > 0:
+        if up_outputs is None or up_outputs.shape != activations.shape:
+            raise ValueError(
+                "clamped expert search needs the raw up projection outputs"
+            )
+        up_magnitude = up_outputs.to(activations).abs()
+        clamped_up = up_magnitude.clamp(max=swiglu_limit).clamp_min(
+            torch.finfo(activations.dtype).tiny
+        )
     golden = activations @ weight.T
     reference = golden.square().mean().sqrt().clamp_min(torch.finfo(torch.float32).eps)
 
     losses = []
     for index in range(21):
         alpha = round(index / 20, 2)
-        scale = amax.pow(alpha).clamp_min(SCALE_FLOOR)
+        scale = magnitude.pow(alpha).clamp_min(SCALE_FLOOR)
+        scaled_activations = activations / scale
+        if swiglu_limit > 0:
+            # Undo the original clamp and account for clamp(up / scale, L).
+            scaled_activations *= (
+                torch.minimum(up_magnitude, swiglu_limit * scale) / clamped_up
+            )
         quantized = (
-            smooth_search._row_int8(activations / scale)
+            smooth_search._row_int8(scaled_activations)
             @ _int4_fake_quant(weight * scale, step).T
         )
         losses.append(((quantized - golden).square().mean().sqrt() / reference).item())
@@ -116,7 +141,15 @@ def search_up_down_alpha(
 
 
 @torch.no_grad()
-def smooth_up_down(w3, w2, activations: torch.Tensor, *, search_step: int = 10) -> dict:
+def smooth_up_down(
+    w3,
+    w2,
+    activations: torch.Tensor,
+    *,
+    search_step: int = 10,
+    up_outputs: torch.Tensor | None = None,
+    swiglu_limit: float = 0.0,
+) -> dict:
     """Smooth one expert in place from the recorded inputs of its ``w2``.
 
     ``activations`` is ``[tokens, intermediate]`` on the device of the weights.
@@ -126,13 +159,17 @@ def smooth_up_down(w3, w2, activations: torch.Tensor, *, search_step: int = 10) 
         return {"alpha": None, "scale": None, "losses": []}
     activations = activations.to(w2.weight.device, torch.float32)
     weight = w2.weight.detach().float()
-    alpha, losses = search_up_down_alpha(activations, weight, search_step)
+    alpha, losses = search_up_down_alpha(
+        activations,
+        weight,
+        search_step,
+        up_outputs=up_outputs,
+        swiglu_limit=swiglu_limit,
+    )
 
-    # The deployed scale uses the mean magnitude, not the search maximum.
     scale = activations.abs().mean(dim=0).pow(alpha).clamp_min(SCALE_FLOOR)
     w2.weight.copy_(weight * scale)
     w3.weight.copy_(w3.weight.detach().float() / scale.unsqueeze(-1))
-    del activations, weight
     return {"alpha": alpha, "scale": scale.cpu(), "losses": losses}
 
 

@@ -54,14 +54,14 @@ def randomize(model: torch.nn.Module) -> None:
                 parameter.zero_()
 
 
-def make_reference(module, **model_args) -> ReferenceModel:
+def make_reference(module, tokenizer=None, **model_args) -> ReferenceModel:
     """A random FP32 reference model wired to the per-sample shared runtime."""
     torch.manual_seed(0)
     previous_dtype = torch.get_default_dtype()
     torch.set_default_dtype(torch.float32)
     try:
         args = module.ModelArgs(expert_dtype=None, **model_args)
-        model = module.Transformer(args).float()
+        model = module.Transformer(args, tokenizer=tokenizer).float()
     finally:
         torch.set_default_dtype(previous_dtype)
     randomize(model)

@@ -62,8 +62,15 @@ def test_samples_do_not_share_cached_attention_state(tiny_reference, tiny_inputs
 
 @requires_official
 def test_rotated_blocks_reproduce_the_original_stream(
-    tiny_reference, tiny_inputs, rotations
+    tiny_reference, tiny_inputs, rotations, monkeypatch
 ):
+    # Exercise float equivalence. The streaming test covers the actual
+    # reference forward, including its internal FP8/FP4 rounding.
+    def identity(value, *_args, **_kwargs):
+        return value
+
+    monkeypatch.setattr(tiny_reference.module, "act_quant", identity)
+    monkeypatch.setattr(tiny_reference.module, "fp4_act_quant", identity)
     stream, query = rotations
     dense = stream.to_dense()
     rotated = rotated_copy(tiny_reference, stream, query)

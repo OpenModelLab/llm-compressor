@@ -51,17 +51,16 @@ INT8_TARGET = (
     r")$"
 )
 DEFAULT_SHARD_BYTES = 4 * 1024**3
+ROTATION_FILE = "optional/quarot.safetensors"
 # Parameters the reference keeps outside BF16: mixing coefficients in FP32 and
 # per-expert router biases in FP32. Names are relative to a block.
-KEEP_DTYPE = re.compile(r"(?:^|\.)hc_|\.ffn\.gate\.bias")
+KEEP_DTYPE = re.compile(r"(?:^|\.)(?:hc_|ffn\.gate\.bias)")
 
 
 @dataclass
 class QuantScope:
     """Which modules are quantized and how."""
 
-    expert_format: str = "int-quantized"
-    expert_observer: str = "ssz"
     expert_step: int = 50
     schemes: dict[str, QuantizationScheme] = field(init=False)
 
@@ -75,13 +74,11 @@ class QuantScope:
                     strategy="channel",
                     symmetric=True,
                     dynamic=False,
-                    observer=self.expert_observer,
-                    observer_kwargs={"step": self.expert_step}
-                    if self.expert_observer == "ssz"
-                    else None,
+                    observer="ssz",
+                    observer_kwargs={"step": self.expert_step},
                 ),
                 input_activations=QuantizationArgs(**DYNAMIC_INT8),
-                format=self.expert_format,
+                format="int-quantized",
             ),
             INT8_TARGET: QuantizationScheme(
                 targets=[f"re:{INT8_TARGET}"],
@@ -99,13 +96,12 @@ class QuantScope:
         }
 
     def scheme_for(self, module_name: str) -> QuantizationScheme | None:
-        for target, scheme in self.schemes.items():
+        for scheme in self.schemes.values():
             if any(match_name(module_name, candidate) for candidate in scheme.targets):
                 return scheme
         return None
 
     def quantization_config(self) -> dict:
-        formats = {scheme.format for scheme in self.schemes.values()}
         config = QuantizationConfig(
             config_groups={
                 "routed_experts": self.schemes[INT4_TARGET],
@@ -113,10 +109,13 @@ class QuantScope:
             },
             ignore=[],
             quantization_status=QuantizationStatus.COMPRESSED,
-            format=next(iter(formats)) if len(formats) == 1 else "mixed-precision",
+            format="int-quantized",
         )
         dumped = config.model_dump()
         dumped["quant_method"] = "compressed-tensors"
+        dumped["optional"] = {
+            "quarot": {"rotation_map": {"global_rotation": ROTATION_FILE}}
+        }
         return dumped
 
 
@@ -144,8 +143,8 @@ class CheckpointWriter:
     def __init__(self, save_dir: str | Path, shard_bytes: int = DEFAULT_SHARD_BYTES):
         self.save_dir = Path(save_dir)
         self.save_dir.mkdir(parents=True, exist_ok=True)
-        if (self.save_dir / "model.safetensors.index.json").exists():
-            raise FileExistsError(f"{self.save_dir} already holds a checkpoint")
+        if any(self.save_dir.iterdir()):
+            raise FileExistsError(f"{self.save_dir} must be empty")
         self.shard_bytes = shard_bytes
         self.weight_map: dict[str, str] = {}
         self.total_bytes = 0
