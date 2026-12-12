@@ -8,14 +8,17 @@ The quantization scope mirrors the msModelSlim ``DeepSeek-V4.1-Flash-1017-w4a8``
 recipe and the tensor names stay in the checkpoint namespace:
 
 * routed experts ``layers.N.ffn.experts.M.{w1,w2,w3}``: INT4 per-channel weights
-  (SSZ) with dynamic INT8 per-token activations;
+  (SSZ) with dynamic INT8 per-token activations, stored ``pack-quantized``
+  (``weight_packed`` int32, ``weight_scale``, ``weight_shape``);
 * ``attn.wq_b``, ``attn.indexer.wq_b`` and ``ffn.shared_experts.{w1,w2,w3}``:
-  INT8 per-channel weights (MinMax) with dynamic INT8 per-token activations;
+  INT8 per-channel weights (MinMax) with dynamic INT8 per-token activations,
+  stored ``int-quantized``;
 * everything else stays in floating point.
 
 Weights are quantized one module at a time with the same helpers as the
-model-free path, so the on-disk layout is identical to a ``model_free_ptq``
-export.
+model-free path, so the on-disk codes are those of a ``model_free_ptq``
+export. The INT4 codes are packed densely with compressed-tensors, eight per
+int32, which halves the expert storage against one code per byte.
 """
 
 import json
@@ -83,7 +86,7 @@ class QuantScope:
                     observer_kwargs={"step": self.expert_step},
                 ),
                 input_activations=QuantizationArgs(**DYNAMIC_INT8),
-                format="int-quantized",
+                format="pack-quantized",
             ),
             INT8_TARGET: QuantizationScheme(
                 targets=[f"re:{INT8_TARGET}"],
@@ -114,7 +117,8 @@ class QuantScope:
             },
             ignore=[],
             quantization_status=QuantizationStatus.COMPRESSED,
-            format="int-quantized",
+            # The groups store their weights differently (packed INT4, INT8).
+            format="mixed-precision",
         )
         dumped = config.model_dump()
         dumped["quant_method"] = "compressed-tensors"
@@ -127,9 +131,16 @@ class QuantScope:
 def quantized_state(
     module_name: str, weight: torch.Tensor, scheme: QuantizationScheme
 ) -> dict[str, torch.Tensor]:
-    """Quantize one 2-D weight and return its compressed state dict."""
+    """Quantize one 2-D weight and return its compressed state dict.
+
+    The scale is searched where ``weight`` lives. Sub-byte codes are then
+    packed on the host: packing is integer-only, so its result does not
+    depend on the device, and the packing operators stay off the NPU.
+    """
     module = initialize_quantized_linear(weight.detach(), scheme, weight.device)
     calibrate_weight(module)
+    if scheme.weights.num_bits < 8:
+        module.to("cpu")
     compress_module(module)
     return {
         f"{module_name}.{name}": tensor for name, tensor in module.state_dict().items()

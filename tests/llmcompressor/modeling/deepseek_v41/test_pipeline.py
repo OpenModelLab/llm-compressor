@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import torch
+from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
 from safetensors import safe_open
 from safetensors.torch import save_file
 from tokenizers import Tokenizer
@@ -211,12 +212,19 @@ def test_pipeline_writes_quantized_and_float_tensors_in_the_checkpoint_namespace
     args = reference.args
     expert = "layers.1.ffn.experts.0.w1"
 
-    assert tensors[f"{expert}.weight"].dtype == torch.int8
-    assert tensors[f"{expert}.weight"].shape == (args.moe_inter_dim, args.dim)
-    # Two's-complement INT4 codes stored one per byte.
-    codes = tensors[f"{expert}.weight"]
-    assert codes.min() >= -8 and codes.max() <= 7
+    # Eight two's-complement INT4 codes per int32, packed along the input dim.
+    packed = tensors[f"{expert}.weight_packed"]
+    assert packed.dtype == torch.int32
+    assert packed.shape == (args.moe_inter_dim, args.dim * 4 // 32)
+    assert tensors[f"{expert}.weight_shape"].tolist() == [args.moe_inter_dim, args.dim]
+    assert f"{expert}.weight" not in tensors
+    codes = unpack_from_int32(packed, 4, tensors[f"{expert}.weight_shape"])
+    assert codes.dtype == torch.int8 and codes.min() >= -8 and codes.max() <= 7
     assert tensors[f"{expert}.weight_scale"].shape == (args.moe_inter_dim, 1)
+    assert tensors["layers.1.ffn.experts.0.w2.weight_packed"].shape == (
+        args.dim,
+        args.moe_inter_dim * 4 // 32,
+    )
 
     query = "layers.1.attn.wq_b"
     assert tensors[f"{query}.weight"].dtype == torch.int8
@@ -287,13 +295,16 @@ def test_pipeline_exports_rotation_and_draft_copies(tiny_run):
 
     quantization = config["quantization_config"]
     assert quantization["quant_method"] == "compressed-tensors"
-    assert quantization["format"] == "int-quantized"
+    # The experts store packed INT4, the INT8 projections one code per byte.
+    assert quantization["format"] == "mixed-precision"
+    assert quantization["config_groups"]["routed_experts"]["weights"]["num_bits"] == 4
+    assert quantization["config_groups"]["routed_experts"]["format"] == "pack-quantized"
+    assert quantization["config_groups"]["w8a8"]["weights"]["num_bits"] == 8
+    assert quantization["config_groups"]["w8a8"]["format"] == "int-quantized"
+    assert set(quantization["config_groups"]) == {"routed_experts", "w8a8"}
     assert quantization["optional"]["quarot"]["rotation_map"]["global_rotation"] == (
         "optional/quarot.safetensors"
     )
-    assert set(quantization["config_groups"]) == {"routed_experts", "w8a8"}
-    assert quantization["config_groups"]["routed_experts"]["weights"]["num_bits"] == 4
-    assert quantization["config_groups"]["w8a8"]["weights"]["num_bits"] == 8
     assert config["model_type"] == "deepseek_v41"
     tokenizer = PreTrainedTokenizerFast.from_pretrained(save_dir)
     assert (
@@ -348,6 +359,59 @@ def test_pipeline_software_mxfp_matches_native_cpu(tiny_run, tmp_path):
             rtol=0,
             msg=name,
         )
+
+
+@requires_official
+def test_pipeline_parallel_loading_and_expert_workers_match_sequential(
+    tiny_run, tmp_path
+):
+    """Reading ahead, threaded decoding and worker processes change where the work runs.
+
+    The result must not change.
+    """
+    native, native_dir, native_report = tiny_run
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(native_dir)
+    ids = _calibration_ids(native.args.vocab_size)
+
+    def run(name, options):
+        reference = reference_model.build_reference_model(
+            native.checkpoint, tokenizer=tokenizer, max_seq_len=64, software_mxfp=True
+        )
+        save_dir = tmp_path / name
+        report = pipeline.run_pipeline(reference, ids, save_dir, options, tokenizer)
+        return report, save_dir
+
+    # One reading thread, nothing read ahead: the original sequential loading.
+    _, sequential_dir = run(
+        "sequential", pipeline.PipelineOptions(load_workers=1, prefetch=False)
+    )
+    # ``tiny_run`` already read every layer ahead with the default thread count.
+    report, workers_dir = run(
+        "workers", pipeline.PipelineOptions(expert_devices=("cpu", "cpu"))
+    )
+
+    assert report["layers"] == native_report["layers"]
+    assert report["options"]["expert_devices"] == ["cpu", "cpu"]
+    expected, sequential, parallel = (
+        _load(native_dir),
+        _load(sequential_dir),
+        _load(workers_dir),
+    )
+    assert parallel.keys() == sequential.keys() == expected.keys()
+    for name in expected:
+        for actual in (sequential[name], parallel[name]):
+            torch.testing.assert_close(
+                actual.view(torch.uint8),
+                expected[name].view(torch.uint8),
+                atol=0,
+                rtol=0,
+                msg=name,
+            )
+    # The shards hold the same tensors in the same order.
+    index = json.loads((workers_dir / "model.safetensors.index.json").read_text())
+    assert index == json.loads(
+        (native_dir / "model.safetensors.index.json").read_text()
+    )
 
 
 @requires_official

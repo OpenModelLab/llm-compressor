@@ -18,12 +18,26 @@ calibration sample advances with it:
 Only one block is resident at a time. Outputs are computed with float weights,
 as in the reference msModelSlim recipe: quantization error is not propagated
 between layers.
+
+The weights of a layer are read and host-decoded by several threads, and
+those of the next layer are read while the current one is processed. The
+per-expert searches and INT4 quantizations are independent of each other and
+of the forward passes; they are sent to worker processes on other devices
+when ``PipelineOptions.expert_devices`` lists any.
 """
 
+import importlib
 import json
+import multiprocessing
+import queue as queue_module
 import shutil
-from contextlib import contextmanager
+import traceback
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
+from io import BytesIO
+from itertools import count
 from pathlib import Path
 from time import perf_counter
 
@@ -37,18 +51,36 @@ from llmcompressor.modeling.deepseek_v41.export import (
     ROTATION_FILE,
     CheckpointWriter,
     QuantScope,
+    quantized_state,
 )
 from llmcompressor.modeling.deepseek_v41.reference_model import ReferenceModel
+
+# Jobs a worker process may have queued or running at once.
+_JOBS_PER_WORKER = 2
+# Host memory kept free besides the prefetched weights of the next layer.
+_PREFETCH_HEADROOM_BYTES = 8 * 1024**3
+_EXHAUSTED = object()
 
 
 @dataclass
 class PipelineOptions:
-    """Calibration device and search budget."""
+    """Calibration devices, loading parallelism and search budgets.
+
+    ``device`` runs the forward passes. ``expert_devices`` lists other
+    devices, one worker process each, that run the per-expert searches and
+    INT4 quantizations; the work stays on ``device`` when it is empty.
+    ``load_workers`` threads read and host-decode the weights of a layer, and
+    ``prefetch`` does that for the next layer while the current one is
+    processed.
+    """
 
     device: str = "cpu"
     expert_step: int = 50
     search_step: int = 10
     search_tokens: int = 8192
+    load_workers: int = 8
+    prefetch: bool = True
+    expert_devices: tuple[str, ...] = ()
 
 
 @dataclass
@@ -67,6 +99,155 @@ def _time_stage(stage: str, device: torch.device):
     if device.type == "npu":
         torch.npu.synchronize(device)
     logger.info("DeepSeek V4.1 {} finished in {:.2f}s", stage, perf_counter() - started)
+
+
+def _convert(value, to_bytes: bool):
+    """Serialize tensors to bytes, or restore them, in lists, tuples and dicts."""
+
+    def convert(item):
+        if isinstance(item, torch.Tensor):
+            if to_bytes:
+                buffer = BytesIO()
+                torch.save(item.detach().cpu(), buffer)
+                return buffer.getvalue()
+            return item
+        if not to_bytes and isinstance(item, bytes):
+            return torch.load(BytesIO(item), weights_only=True)
+        if isinstance(item, dict):
+            return {key: convert(nested) for key, nested in item.items()}
+        if isinstance(item, list):
+            return [convert(nested) for nested in item]
+        if isinstance(item, tuple):
+            return tuple(convert(nested) for nested in item)
+        return item
+
+    return convert(value)
+
+
+def _search_expert(device, activations, weight, up_outputs, search_step, swiglu_limit):
+    """Worker job: search the ``up-down`` scale of one expert on ``device``."""
+    return smoothing.search_up_down(
+        activations,
+        weight.to(device).float(),
+        search_step=search_step,
+        up_outputs=up_outputs,
+        swiglu_limit=swiglu_limit,
+    )
+
+
+def _quantize_expert(device, module_name, weight, scheme):
+    """Worker job: quantize and pack one expert weight on ``device``."""
+    return quantized_state(module_name, weight.to(device), scheme)
+
+
+def _expert_worker(device, jobs, results):
+    """Take ``(ticket, function, arguments)`` from ``jobs`` until it is told to stop.
+
+    Each job is decoded, run as ``function(device, *arguments)`` and its
+    result is put back on ``results``.
+    """
+    if device.startswith("npu"):
+        import torch_npu  # noqa: F401 -- registers the npu backend
+
+        torch.npu.set_device(torch.device(device))
+    while True:
+        ticket, path, arguments = jobs.get()
+        if path is None:
+            return
+        try:
+            module_name, _, name = path.rpartition(".")
+            function = getattr(importlib.import_module(module_name), name)
+            value = function(device, *_convert(arguments, to_bytes=False))
+            results.put((ticket, True, _convert(value, to_bytes=True)))
+        except Exception:  # noqa: BLE001 -- the traceback is reported in the parent
+            results.put((ticket, False, traceback.format_exc()))
+
+
+class ExpertWorkers:
+    """Worker processes that run per-expert jobs, one process per device.
+
+    Every worker owns one device and takes its next job from a shared queue,
+    so the experts of a layer spread themselves over the devices. Tensors
+    cross the process boundary as serialized bytes: no shared memory or file
+    descriptor is passed, so a long run cannot run out of either.
+    """
+
+    def __init__(self, devices):
+        if not devices:
+            raise ValueError("ExpertWorkers needs at least one device")
+        context = multiprocessing.get_context("spawn")
+        self._jobs = context.Queue()
+        self._results = context.Queue()
+        self._processes = [
+            context.Process(
+                target=_expert_worker,
+                args=(device, self._jobs, self._results),
+                daemon=True,
+            )
+            for device in devices
+        ]
+        for process in self._processes:
+            process.start()
+        self._tickets = count()
+        self._finished: dict[int, tuple[bool, object]] = {}
+
+    def _submit(self, function, arguments) -> int:
+        ticket = next(self._tickets)
+        path = f"{function.__module__}.{function.__name__}"
+        self._jobs.put((ticket, path, _convert(arguments, True)))
+        return ticket
+
+    def _collect(self, ticket: int):
+        """Wait for the result of ``ticket``; a failed job raises in this process."""
+        while ticket not in self._finished:
+            try:
+                done, ok, payload = self._results.get(timeout=10)
+            except queue_module.Empty:
+                if all(not process.is_alive() for process in self._processes):
+                    raise RuntimeError(
+                        "every expert worker process has exited"
+                    ) from None
+                continue
+            self._finished[done] = (ok, payload)
+        ok, payload = self._finished.pop(ticket)
+        if not ok:
+            raise RuntimeError(f"an expert worker failed:\n{payload}")
+        return _convert(payload, to_bytes=False)
+
+    def map(self, function, jobs):
+        """Yield ``function(device, *job)`` per job, in order, as workers finish them.
+
+        At most a few jobs per worker are queued, which bounds the tensors
+        waiting to be sent.
+        """
+        jobs = iter(jobs)
+        tickets = deque()
+        limit = _JOBS_PER_WORKER * len(self._processes)
+        while True:
+            while len(tickets) < limit:
+                job = next(jobs, _EXHAUSTED)
+                if job is _EXHAUSTED:
+                    break
+                tickets.append(self._submit(function, job))
+            if not tickets:
+                return
+            yield self._collect(tickets.popleft())
+
+    def close(self) -> None:
+        for _ in self._processes:
+            self._jobs.put((-1, None, None))
+        for process in self._processes:
+            process.join(timeout=60)
+            if process.is_alive():
+                process.terminate()
+        self._jobs.close()
+        self._results.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        self.close()
 
 
 def _forward_block(
@@ -110,6 +291,51 @@ def _norm_consumers(attn) -> list:
     return consumers
 
 
+def _search_experts(
+    experts, expert_inputs, expert_ups, options: PipelineOptions, workers
+):
+    """The search result of each expert, or ``None`` where no token reached it.
+
+    With worker processes, each expert's search runs on a worker device and
+    only the chosen scale comes back; the weights are then smoothed on the
+    calibration device.
+    """
+    searched = []
+    if workers is None:
+        for expert, recorder, up_recorder in zip(experts, expert_inputs, expert_ups):
+            if not recorder.values:
+                searched.append(None)
+                continue
+            searched.append(
+                smoothing.search_up_down(
+                    recorder.concatenated(),
+                    expert.w2.weight.detach().float(),
+                    search_step=options.search_step,
+                    up_outputs=(
+                        up_recorder.concatenated() if up_recorder is not None else None
+                    ),
+                    swiglu_limit=expert.swiglu_limit,
+                )
+            )
+        return searched
+
+    def jobs():
+        for expert, recorder, up_recorder in zip(experts, expert_inputs, expert_ups):
+            if recorder.values:
+                yield (
+                    recorder.concatenated(),
+                    expert.w2.weight.detach().cpu(),
+                    up_recorder.concatenated() if up_recorder is not None else None,
+                    options.search_step,
+                    expert.swiglu_limit,
+                )
+
+    results = iter(workers.map(_search_expert, jobs()))
+    for recorder in expert_inputs:
+        searched.append(next(results) if recorder.values else None)
+    return searched
+
+
 def _smooth_block(
     block,
     reference: ReferenceModel,
@@ -117,6 +343,7 @@ def _smooth_block(
     engram_hashes: list,
     options: PipelineOptions,
     inverse_stream,
+    workers=None,
 ):
     """Collect activations on the block and apply both smoothings."""
     experts = [expert for expert in block.ffn.experts if expert is not None]
@@ -155,17 +382,17 @@ def _smooth_block(
             handle.remove()
 
     report = LayerReport(layer=block.layer_id, experts_smoothed=0)
-    for expert, recorder, up_recorder in zip(experts, expert_inputs, expert_ups):
-        result = smoothing.smooth_up_down(
-            expert.w3,
-            expert.w2,
-            recorder.concatenated(),
-            search_step=options.search_step,
-            up_outputs=up_recorder.concatenated() if up_recorder is not None else None,
-            swiglu_limit=expert.swiglu_limit,
-        )
-        report.expert_alpha.append(result["alpha"])
-        report.experts_smoothed += result["alpha"] is not None
+    searched = _search_experts(experts, expert_inputs, expert_ups, options, workers)
+    for expert, result in zip(experts, searched):
+        report.expert_alpha.append(result["alpha"] if result else None)
+        if result is not None:
+            smoothing.apply_up_down(
+                expert.w3,
+                expert.w2,
+                expert.w2.weight.detach().float(),
+                result["scale"],
+            )
+            report.experts_smoothed += 1
     report.attn_norm = _summarise(
         smoothing.smooth_norm_linear(
             block.attn_norm,
@@ -193,13 +420,44 @@ def _summarise(result: dict) -> dict:
 
 
 def _write_block(
-    block, layer_id: int, scope: QuantScope, writer: CheckpointWriter
+    block,
+    layer_id: int,
+    scope: QuantScope,
+    writer: CheckpointWriter,
+    workers: ExpertWorkers | None = None,
 ) -> None:
-    """Quantize the in-scope weights of a block and write all of its tensors."""
-    for name, parameter in block.named_parameters():
+    """Quantize the in-scope weights of a block and write all of its tensors.
+
+    With worker processes, the INT4 expert weights are quantized and packed
+    there; they are written in the same order as without workers, so the
+    shards are laid out the same way.
+    """
+    named = list(block.named_parameters())
+
+    def int4_matrices():
+        """``(module name, weight, scheme)`` for each INT4 matrix, lazily."""
+        for name, parameter in named:
+            module_name = f"layers.{layer_id}.{name}"[: -len(".weight")]
+            scheme = scope.scheme_for(module_name)
+            if (
+                name.endswith(".weight")
+                and scheme is not None
+                and scheme.weights.num_bits < 8
+            ):
+                yield module_name, parameter.detach().cpu(), scheme
+
+    packed = {}
+    if workers is not None:
+        names = (matrix[0] for matrix in int4_matrices())
+        packed = dict(zip(names, workers.map(_quantize_expert, int4_matrices())))
+
+    for name, parameter in named:
         full = f"layers.{layer_id}.{name}"
         module_name = full[: -len(".weight")]
-        if name.endswith(".weight") and scope.scheme_for(module_name) is not None:
+        if name.endswith(".weight") and module_name in packed:
+            for tensor_name, tensor in packed[module_name].items():
+                writer.add(tensor_name, tensor)
+        elif name.endswith(".weight") and scope.scheme_for(module_name) is not None:
             writer.add_module(scope, module_name, parameter, dtype=torch.bfloat16)
         elif (
             not parameter.is_floating_point()
@@ -211,6 +469,60 @@ def _write_block(
         else:
             # Every other float tensor is stored in BF16, as in the reference recipe.
             writer.add(full, parameter.to(torch.bfloat16))
+
+
+def _host_bytes_available():
+    """Bytes of host memory available to this process, or ``None`` if unknown."""
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as file:
+            for line in file:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return None
+
+
+def _start_prefetch(reference, block, options: PipelineOptions, prefetch):
+    """Read and host-decode ``block`` in the background, or ``None`` to not read ahead.
+
+    The decoded weights stay in host memory until the block is hydrated, so
+    the read-ahead is skipped when they would not leave the headroom free.
+    """
+    if block is None or prefetch is None:
+        return None
+    needed = reference_model.staged_module_bytes(block)
+    available = _host_bytes_available()
+    if available is not None and available < needed + _PREFETCH_HEADROOM_BYTES:
+        logger.warning(
+            "DeepSeek V4.1 layer {}/{} is not read ahead: {:.1f} GiB of host memory "
+            "is free and its weights need about {:.1f} GiB plus {:.0f} GiB of headroom",
+            block.layer_id + 1,
+            reference.args.n_layers,
+            available / 1024**3,
+            needed / 1024**3,
+            _PREFETCH_HEADROOM_BYTES / 1024**3,
+        )
+        return None
+    return prefetch.submit(
+        reference_model.stage_module, reference, block, options.load_workers
+    )
+
+
+def _finish_prefetch(prefetched, layer: str):
+    """The weights read ahead for the next layer, once that read has finished."""
+    if prefetched is None:
+        return None
+    waited = perf_counter()
+    staged = prefetched.result()
+    waited = perf_counter() - waited
+    if waited > 1.0:
+        logger.info(
+            "DeepSeek V4.1 {} waited {:.2f}s for the next layer's weights",
+            layer,
+            waited,
+        )
+    return staged
 
 
 def _write_top_level(
@@ -295,7 +607,9 @@ def run_pipeline(
 
     with torch.no_grad():
         embed = reference.model.embed
-        reference_model.hydrate_module(reference, embed, "cpu")
+        reference_model.hydrate_module(
+            reference, embed, "cpu", workers=options.load_workers
+        )
         embed.weight.copy_(transforms.rotate_embedding(embed.weight, stream))
         states = [
             reference_model.embed_tokens(reference, ids) for ids in calibration_ids
@@ -304,42 +618,79 @@ def run_pipeline(
     engram_hashes = _engram_hashes(reference, calibration_ids)
 
     reports = []
-    for block in reference.model.layers:
-        layer = f"layer {block.layer_id + 1}/{args.n_layers}"
-        layer_started = perf_counter()
-        logger.info("DeepSeek V4.1 {} started", layer)
-        with _time_stage(f"{layer} hydrate", device):
-            reference_model.hydrate_module(reference, block, device)
-        with _time_stage(f"{layer} rotate", device):
-            transforms.rotate_block(block, stream, query)
-        with _time_stage(f"{layer} smooth", device):
-            reports.append(
-                _smooth_block(
-                    block, reference, states, engram_hashes, options, inverse_stream
-                )
+    layers = reference.model.layers
+    staged = None
+    with ExitStack() as stack:
+        workers = (
+            stack.enter_context(ExpertWorkers(options.expert_devices))
+            if options.expert_devices
+            else None
+        )
+        prefetch = (
+            stack.enter_context(
+                ThreadPoolExecutor(1, thread_name_prefix="dsv41-prefetch")
             )
-        with _time_stage(f"{layer} export", device):
-            _write_block(block, block.layer_id, scope, writer)
-        with _time_stage(f"{layer} forward", device), torch.no_grad():
-            states = [
-                tuple(
-                    tensor.to("cpu")
-                    for tensor in _forward_block(
-                        reference,
+            if options.prefetch and len(layers) > 1
+            else None
+        )
+        if workers is not None:
+            logger.info(
+                "DeepSeek V4.1 expert searches and INT4 quantization run on {}",
+                options.expert_devices,
+            )
+        for index, block in enumerate(layers):
+            layer = f"layer {block.layer_id + 1}/{args.n_layers}"
+            layer_started = perf_counter()
+            logger.info("DeepSeek V4.1 {} started", layer)
+            with _time_stage(f"{layer} hydrate", device):
+                reference_model.hydrate_module(
+                    reference,
+                    block,
+                    device,
+                    staged=staged,
+                    workers=options.load_workers,
+                )
+            # The host copies of this layer's weights are on the device now.
+            staged = None
+            upcoming = layers[index + 1] if index + 1 < len(layers) else None
+            prefetched = _start_prefetch(reference, upcoming, options, prefetch)
+            with _time_stage(f"{layer} rotate", device):
+                transforms.rotate_block(block, stream, query)
+            with _time_stage(f"{layer} smooth", device):
+                reports.append(
+                    _smooth_block(
                         block,
-                        hidden.to(options.device),
-                        pre_mix.to(options.device),
-                        key,
+                        reference,
+                        states,
                         engram_hashes,
+                        options,
                         inverse_stream,
+                        workers,
                     )
                 )
-                for key, (hidden, pre_mix) in enumerate(states)
-            ]
-            reference_model.offload_module(block)
-        logger.info(
-            "DeepSeek V4.1 {} total {:.2f}s", layer, perf_counter() - layer_started
-        )
+            with _time_stage(f"{layer} export", device):
+                _write_block(block, block.layer_id, scope, writer, workers)
+            with _time_stage(f"{layer} forward", device), torch.no_grad():
+                states = [
+                    tuple(
+                        tensor.to("cpu")
+                        for tensor in _forward_block(
+                            reference,
+                            block,
+                            hidden.to(options.device),
+                            pre_mix.to(options.device),
+                            key,
+                            engram_hashes,
+                            inverse_stream,
+                        )
+                    )
+                    for key, (hidden, pre_mix) in enumerate(states)
+                ]
+                reference_model.offload_module(block)
+            staged = _finish_prefetch(prefetched, layer)
+            logger.info(
+                "DeepSeek V4.1 {} total {:.2f}s", layer, perf_counter() - layer_started
+            )
 
     _write_top_level(reference, writer, stream, args)
     if tokenizer is not None:
@@ -371,7 +722,12 @@ def run_pipeline(
     writer.finish(model_config)
 
     report = {
-        "options": {**asdict(options), "software_mxfp": reference.software_mxfp},
+        # The device tuple is stored as a list, which is what the JSON holds.
+        "options": {
+            **asdict(options),
+            "expert_devices": list(options.expert_devices),
+            "software_mxfp": reference.software_mxfp,
+        },
         "layers": [asdict(item) for item in reports],
     }
     (writer.save_dir / "calibration_report.json").write_text(

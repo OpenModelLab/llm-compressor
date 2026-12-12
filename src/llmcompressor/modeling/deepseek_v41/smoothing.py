@@ -141,6 +141,49 @@ def search_up_down_alpha(
 
 
 @torch.no_grad()
+def search_up_down(
+    activations: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    search_step: int = 10,
+    up_outputs: torch.Tensor | None = None,
+    swiglu_limit: float = 0.0,
+) -> dict:
+    """Search the ``up-down`` scale of one expert without touching its weights.
+
+    ``activations`` is the ``[tokens, intermediate]`` input of ``w2`` and
+    ``weight`` the float ``w2`` weight, both on the device that runs the
+    search. Returns the chosen ``alpha``, the ``scale`` to apply and the
+    search losses; the tensors are given back on the host so the search can
+    run in a worker process on another device.
+    """
+    activations = activations.to(weight.device, torch.float32)
+    alpha, losses = search_up_down_alpha(
+        activations,
+        weight,
+        search_step,
+        up_outputs=up_outputs,
+        swiglu_limit=swiglu_limit,
+    )
+    scale = activations.abs().mean(dim=0).pow(alpha).clamp_min(SCALE_FLOOR)
+    return {"alpha": alpha, "scale": scale.cpu(), "losses": losses}
+
+
+@torch.no_grad()
+def apply_up_down(w3, w2, weight: torch.Tensor, scale: torch.Tensor) -> None:
+    """Smooth an expert in place.
+
+    ``w3``'s output channels are divided by ``scale`` and ``w2``'s input channels are
+    multiplied by it.
+
+    ``weight`` is the float ``w2`` weight the ``scale`` was searched for.
+    """
+    scale = scale.to(weight.device)
+    w2.weight.copy_(weight * scale)
+    w3.weight.copy_(w3.weight.detach().float() / scale.unsqueeze(-1))
+
+
+@torch.no_grad()
 def smooth_up_down(
     w3,
     w2,
@@ -157,20 +200,16 @@ def smooth_up_down(
     """
     if activations.shape[0] == 0:
         return {"alpha": None, "scale": None, "losses": []}
-    activations = activations.to(w2.weight.device, torch.float32)
     weight = w2.weight.detach().float()
-    alpha, losses = search_up_down_alpha(
+    result = search_up_down(
         activations,
         weight,
-        search_step,
+        search_step=search_step,
         up_outputs=up_outputs,
         swiglu_limit=swiglu_limit,
     )
-
-    scale = activations.abs().mean(dim=0).pow(alpha).clamp_min(SCALE_FLOOR)
-    w2.weight.copy_(weight * scale)
-    w3.weight.copy_(w3.weight.detach().float() / scale.unsqueeze(-1))
-    return {"alpha": alpha, "scale": scale.cpu(), "losses": losses}
+    apply_up_down(w3, w2, weight, result["scale"])
+    return result
 
 
 @torch.no_grad()

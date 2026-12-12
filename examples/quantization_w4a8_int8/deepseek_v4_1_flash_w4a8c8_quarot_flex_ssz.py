@@ -14,12 +14,21 @@ official MXFP release, following the msModelSlim
 * ``norm-linear`` smoothing of ``attn_norm`` and ``attn.q_norm``;
 * routed experts INT4 (SSZ) with dynamic INT8 activations, ``attn.wq_b``,
   ``attn.indexer.wq_b`` and the shared experts INT8 with dynamic INT8
-  activations. Routed INT4 codes are stored one per byte.
+  activations. Routed INT4 codes are packed eight to an int32
+  (compressed-tensors ``pack-quantized``).
 
 The forward model is the reference implementation in the checkpoint's
 ``inference/`` folder (``transformers`` has no ``deepseek_v41`` model). One
 decoder layer is resident at a time, so the run needs a single device plus host
 memory for the calibration activations, not a BF16 copy of the model.
+
+The weights of each layer are read and host-decoded by ``--load-workers``
+threads, one layer ahead of its use. The per-expert searches and INT4
+quantization take most of the remaining time; ``--expert-devices`` hands them
+to worker processes on other cards, e.g. with
+``ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 --device npu:0
+--expert-devices npu:1,npu:2,npu:3,npu:4,npu:5,npu:6,npu:7``. Device indices
+count the cards made visible by ``ASCEND_RT_VISIBLE_DEVICES``.
 
 Calibration samples are text-only ``messages`` records rendered with the
 checkpoint's chat template, for example the science/code profiles of the
@@ -37,7 +46,8 @@ Example::
       --model /mnt/models/DeepSeek-V4.1-Flash-1017 \\
       --calibration-data /mnt/data/calib/text_quick_192.jsonl \\
       --save-dir /mnt/models/DeepSeek-V4.1-Flash-1017-w4a8c8-llmc \\
-      --device npu:0 --software-mxfp
+      --device npu:0 --software-mxfp \\
+      --expert-devices npu:1,npu:2,npu:3,npu:4,npu:5,npu:6,npu:7
 """
 
 import argparse
@@ -91,6 +101,26 @@ def parse_args() -> argparse.Namespace:
         help="decode MXFP weights on CPU and emulate E4M3 in the forward (use on A2)",
     )
     parser.add_argument(
+        "--expert-devices",
+        default="",
+        help=(
+            "comma-separated devices, e.g. npu:1,npu:2, whose worker processes run "
+            "the per-expert searches and INT4 quantization (default: on --device); "
+            "list every other visible card"
+        ),
+    )
+    parser.add_argument(
+        "--load-workers",
+        type=int,
+        default=8,
+        help="threads that read and host-decode the weights of a layer",
+    )
+    parser.add_argument(
+        "--no-prefetch",
+        action="store_true",
+        help="read each layer's weights when it is hydrated instead of one layer ahead",
+    )
+    parser.add_argument(
         "--expert-step",
         type=int,
         default=50,
@@ -122,9 +152,23 @@ def parse_args() -> argparse.Namespace:
             args.expert_step,
             args.search_step,
             args.search_tokens,
+            args.load_workers,
         )
     ):
-        parser.error("sample, sequence length and search budgets must be positive")
+        parser.error(
+            "sample, sequence length, search and loading budgets must be positive"
+        )
+    expert_devices = tuple(
+        device.strip() for device in args.expert_devices.split(",") if device.strip()
+    )
+    if args.device in expert_devices:
+        parser.error(
+            f"--expert-devices must not include --device ({args.device}): the workers "
+            "would share the card that runs the forward passes"
+        )
+    if len(set(expert_devices)) != len(expert_devices):
+        parser.error("--expert-devices must not repeat a device")
+    args.expert_devices = expert_devices
     if Path(args.save_dir).exists() and any(Path(args.save_dir).iterdir()):
         raise SystemExit(f"--save-dir must be empty or absent, got {args.save_dir}")
     return args
@@ -158,6 +202,9 @@ def main() -> None:
         expert_step=args.expert_step,
         search_step=args.search_step,
         search_tokens=args.search_tokens,
+        load_workers=args.load_workers,
+        prefetch=not args.no_prefetch,
+        expert_devices=args.expert_devices,
     )
     report = pipeline.run_pipeline(
         reference, calibration_ids, args.save_dir, options, tokenizer=tokenizer

@@ -21,6 +21,8 @@ import importlib.util
 import json
 import sys
 import types
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -327,23 +329,24 @@ def _materialize_buffers(
             sub.register_buffer(name, value.clone())
 
 
-def decode_checkpoint_tensor(
-    reference: ReferenceModel, name: str, device: str | torch.device = "cpu"
-) -> torch.Tensor:
-    """Load one checkpoint tensor, decoding MXFP4/MXFP8 storage to BF16 on ``device``.
-
-    The software MXFP path decodes on CPU before transferring BF16 to the
-    calibration device, so the device never receives an MXFP tensor.
-    """
+def _checkpoint_stems(name: str, weight_map: dict[str, str]) -> list[str]:
+    """A weight's name and that of its MX scale, when the checkpoint has one."""
     stems = [name]
-    if (
-        name.endswith(".weight")
-        and f"{name[: -len('.weight')]}.scale" in reference.weight_map
-    ):
+    if name.endswith(".weight") and f"{name[: -len('.weight')]}.scale" in weight_map:
         stems.append(f"{name[: -len('.weight')]}.scale")
-    decode_device = "cpu" if reference.software_mxfp and len(stems) > 1 else device
+    return stems
+
+
+def read_checkpoint_tensor(
+    reference: ReferenceModel, name: str
+) -> dict[str, torch.Tensor]:
+    """Read one checkpoint tensor and its MX scale from the checkpoint, undecoded.
+
+    Both are read on the host. A scale keeps its raw E8M0 bytes, which is
+    what the dequantizer accepts.
+    """
     tensors = {}
-    for tensor_name in stems:
+    for tensor_name in _checkpoint_stems(name, reference.weight_map):
         with safe_open(
             reference.checkpoint / reference.weight_map[tensor_name],
             framework="pt",
@@ -351,13 +354,139 @@ def decode_checkpoint_tensor(
         ) as file:
             tensor = file.get_tensor(tensor_name)
         if tensor.dtype == torch.float8_e8m0fnu:
-            # The dequantizer accepts raw E8M0 bytes.
             tensor = tensor.view(torch.uint8)
-        tensors[tensor_name] = tensor.to(decode_device)
+        tensors[tensor_name] = tensor
+    return tensors
+
+
+def decode_checkpoint_stems(
+    reference: ReferenceModel,
+    stems: dict[str, torch.Tensor],
+    name: str,
+    device: str | torch.device = "cpu",
+) -> torch.Tensor:
+    """Decode tensors read by :func:`read_checkpoint_tensor` onto ``device``.
+
+    The software MXFP path decodes on CPU before transferring BF16 to the
+    calibration device, so the device never receives an MXFP tensor.
+    """
+    decode_device = "cpu" if reference.software_mxfp and len(stems) > 1 else device
+    tensors = {key: value.to(decode_device) for key, value in stems.items()}
     if len(tensors) == 1:
         return next(iter(tensors.values()))
     decoded = MXFPDequantizer(dtype=torch.bfloat16).process(tensors)[name]
     return decoded.to(device)
+
+
+def decode_checkpoint_tensor(
+    reference: ReferenceModel, name: str, device: str | torch.device = "cpu"
+) -> torch.Tensor:
+    """Load a checkpoint tensor, decoding its MXFP4/MXFP8 storage to BF16.
+
+    The BF16 result is placed on ``device``.
+    """
+    return decode_checkpoint_stems(
+        reference, read_checkpoint_tensor(reference, name), name, device
+    )
+
+
+def stage_checkpoint_tensor(reference: ReferenceModel, name: str):
+    """Read a tensor ahead of its layer and decode it when decoding happens on the host.
+
+    Returns what :func:`decode_checkpoint_stems` takes: the undecoded tensors
+    and, when the software MXFP path would decode them on the host anyway,
+    the decoded BF16 weight. A tensor that is decoded on the device is only
+    read.
+    """
+    stems = read_checkpoint_tensor(reference, name)
+    if reference.software_mxfp and len(stems) > 1:
+        return stems, decode_checkpoint_stems(reference, stems, name, "cpu")
+    return stems, None
+
+
+def _decode_staged(
+    reference: ReferenceModel, staged, name: str, device
+) -> torch.Tensor:
+    stems, decoded = staged
+    if decoded is not None:
+        return decoded.to(device)
+    return decode_checkpoint_stems(reference, stems, name, device)
+
+
+def _staged_tensors(reference: ReferenceModel, names: list[str], workers: int):
+    """Yield ``(name, staged)`` for ``names`` in order, reading ahead in a thread pool.
+
+    Reading and host decoding release the interpreter lock, so ``workers``
+    threads decode that many tensors at once while at most twice as many are
+    in flight, which bounds the host memory of the decoded weights.
+    """
+    if workers <= 1:
+        for name in names:
+            yield name, stage_checkpoint_tensor(reference, name)
+        return
+    ahead = min(len(names), 2 * workers)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque(
+            (name, pool.submit(stage_checkpoint_tensor, reference, name))
+            for name in names[:ahead]
+        )
+        for name in names[ahead:]:
+            yield _staged_result(pending.popleft())
+            pending.append(
+                (name, pool.submit(stage_checkpoint_tensor, reference, name))
+            )
+        while pending:
+            yield _staged_result(pending.popleft())
+
+
+def _staged_result(pending: tuple[str, Future]):
+    """Wait for one read-ahead tensor; a failed read raises here."""
+    name, future = pending
+    return name, future.result()
+
+
+def _parameter_prefixes(
+    reference: ReferenceModel, module: torch.nn.Module
+) -> list[tuple[str, str]] | None:
+    """``(parameter name, prefix)`` for each parameter of ``module``.
+
+    ``None`` when ``module`` is not part of the reference model.
+
+    A parameter's checkpoint name is its prefix followed by its name in
+    ``module``.
+    """
+    prefixes = {
+        id(sub): f"{name}." if name else ""
+        for name, sub in reference.model.named_modules()
+    }
+    prefix = prefixes.get(id(module))
+    if prefix is None and module is not reference.model:
+        return None
+    return [(name, prefix) for name, _ in module.named_parameters()]
+
+
+def stage_module(
+    reference: ReferenceModel, module: torch.nn.Module, workers: int
+) -> dict:
+    """Read and host-decode every parameter of ``module`` for a later hydrate.
+
+    The decoded weights stay on the host, so a BF16 copy of the parameters
+    must fit in memory next to the calibration state.
+    """
+    named = _parameter_prefixes(reference, module)
+    if named is None:
+        raise ValueError("module is not part of the reference model")
+    names = [prefix + name for name, prefix in named]
+    return dict(_staged_tensors(reference, names, workers))
+
+
+def staged_module_bytes(module: torch.nn.Module) -> int:
+    """An upper bound on the host bytes :func:`stage_module` needs for ``module``.
+
+    A decoded weight is BF16 or smaller, and an undecoded MXFP weight is
+    smaller still.
+    """
+    return sum(2 * parameter.numel() for parameter in module.parameters())
 
 
 def _replace_parameters(module: torch.nn.Module, factory) -> None:
@@ -378,27 +507,36 @@ def hydrate_module(
     reference: ReferenceModel,
     module: torch.nn.Module,
     device: str | torch.device = "cpu",
+    staged: dict | None = None,
+    workers: int = 1,
 ) -> None:
     """Replace the ``meta`` parameters of ``module`` with decoded checkpoint values.
 
     Parameters are looked up by their name in the whole model, which is also
-    their checkpoint name.
+    their checkpoint name. ``staged`` holds tensors already read by
+    :func:`stage_module`; parameters it does not have are read with
+    ``workers`` threads.
     """
-    prefixes = {
-        id(sub): f"{name}." if name else ""
-        for name, sub in reference.model.named_modules()
-    }
-    prefix = prefixes.get(id(module), "")
-    if not prefix and module is not reference.model:
+    named = _parameter_prefixes(reference, module)
+    if named is None:
         raise ValueError("module is not part of the reference model")
-
-    def decoded(name: str, parameter: torch.nn.Parameter) -> torch.Tensor:
-        return decode_checkpoint_tensor(reference, prefix + name, device).to(
-            dtype=parameter.dtype
-        )
+    names = [prefix + name for name, prefix in named]
+    if staged is None:
+        source = _staged_tensors(reference, names, workers)
+    else:
+        missing = [name for name in names if name not in staged]
+        staged.update(dict(_staged_tensors(reference, missing, workers)))
+        source = ((name, staged[name]) for name in names)
 
     with torch.no_grad():
-        _replace_parameters(module, decoded)
+        values = {}
+        for (name, _), parameter, (full_name, tensors) in zip(
+            named, module.parameters(), source
+        ):
+            values[name] = _decode_staged(reference, tensors, full_name, device).to(
+                dtype=parameter.dtype
+            )
+        _replace_parameters(module, lambda name, parameter: values.pop(name))
     _move_buffers(module, device)
 
 
