@@ -8,11 +8,15 @@ from functools import wraps
 import torch
 import torch.distributed as dist
 from compressed_tensors import ModelCompressor, SparsityCompressionConfig
+from compressed_tensors.compressors.mx_utils import compress_mx_scale
 from compressed_tensors.config import CompressionFormat
 from compressed_tensors.distributed import is_source_process
 from compressed_tensors.offload import OffloadCache, from_accelerate, to_accelerate
 from compressed_tensors.offload.cache import DiskCache
-from compressed_tensors.quantization import QuantizationConfig
+from compressed_tensors.quantization import (
+    QuantizationConfig,
+    is_cached_attention_module,
+)
 from compressed_tensors.utils import deprecated
 from huggingface_hub import hf_hub_download
 from loguru import logger
@@ -92,6 +96,36 @@ def _retie_embeddings(model: PreTrainedModel):
     logger.info("Re-tied input/output embeddings; saving a single shared table.")
 
 
+def _encode_kv_cache_scales(model: PreTrainedModel):
+    """Encode uint8 (power-of-2) kv cache scales to E8M0 exponents in-place.
+
+    kv cache scales are calibrated as float power-of-2 scales; a
+    kv_cache_scheme with scale_dtype=uint8 expects them stored as E8M0
+    exponents (bias 127). Encoding happens at save time, mirroring how MX
+    weight scales are compressed by their format compressors, so the
+    in-memory model keeps float scales until the checkpoint is written.
+    """
+    for module in model.modules():
+        if not is_cached_attention_module(module):
+            continue
+
+        scheme = getattr(module, "quantization_scheme", None)
+        inputs = getattr(scheme, "input_activations", None) if scheme else None
+        if inputs is None or inputs.scale_dtype != torch.uint8:
+            continue
+
+        for base_name in ("k", "v"):
+            scale = getattr(module, f"{base_name}_scale", None)
+            if scale is None or not scale.dtype.is_floating_point:
+                continue
+            encoded = compress_mx_scale(scale, inputs.scale_dtype)
+            setattr(
+                module,
+                f"{base_name}_scale",
+                torch.nn.Parameter(encoded, requires_grad=False),
+            )
+
+
 def modify_save_pretrained(model: PreTrainedModel):
     """
     Overrides a PreTrainedModel's save_pretrained() method with a wrapped version that
@@ -162,6 +196,7 @@ def modify_save_pretrained(model: PreTrainedModel):
             # modifiers and pipelines to perform layerwise compression
             if save_compressed:
                 compressor.compress_model(model, skip_compressed=True)
+                _encode_kv_cache_scales(model)
 
             # Re-tie input and output embeddings before offload conversion so a
             # shared table is written once. Offloading splits a tied weight into

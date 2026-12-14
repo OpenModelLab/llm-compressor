@@ -18,6 +18,7 @@ from compressed_tensors.quantization import (
     QuantizationConfig,
     QuantizationScheme,
     QuantizationStatus,
+    QuantizationType,
     apply_quantization_config,
     disable_quantization,
     enable_quantization,
@@ -203,6 +204,27 @@ class QuantizationMixin(HooksMixin):
 
         return value
 
+    @field_validator("kv_cache_scheme")
+    def validate_kv_cache_scheme(
+        cls, value: QuantizationArgs | None
+    ) -> QuantizationArgs | None:
+        if value is None:
+            return value
+
+        if value.scale_dtype == torch.uint8:
+            if (
+                value.type != QuantizationType.FLOAT.value
+                or value.num_bits != 8
+                or not value.symmetric
+            ):
+                raise ValueError(
+                    "kv_cache_scheme with scale_dtype=uint8 encodes power-of-2 "
+                    "(E8M0) scale exponents and requires float type, 8 data "
+                    "bits, and symmetric quantization"
+                )
+
+        return value
+
     @property
     def resolved_targets(self) -> set[str]:
         """
@@ -262,9 +284,7 @@ class QuantizationMixin(HooksMixin):
             # ``memoryless_minmax``. Data-free observers selected by the
             # recipe (e.g. ``mxfp4_ceil_x``) only read the weights and are
             # kept, so the draft is quantized like the backbone.
-            self._initialize_observers(
-                module, force_datafree="mtp" in name
-            )
+            self._initialize_observers(module, force_datafree="mtp" in name)
             self._calibration_hooks |= self._initialize_hooks(module)
             apply_calibration_status(module)
 
@@ -587,7 +607,9 @@ class QuantizationMixin(HooksMixin):
         # calibration data is available.
         return "imatrix_mse" if has_calibration_data else "memoryless_minmax"
 
-    def _initialize_observers(self, module: torch.nn.Module, force_datafree: bool = False):
+    def _initialize_observers(
+        self, module: torch.nn.Module, force_datafree: bool = False
+    ):
         if not hasattr(module, "quantization_scheme"):
             return
 
@@ -613,7 +635,9 @@ class QuantizationMixin(HooksMixin):
 
         # weight observers (used by child modifier or `observe` and `update_qparams`)
         if weight:
-            initialize_observer(module, base_name="weight", force_datafree=force_datafree)
+            initialize_observer(
+                module, base_name="weight", force_datafree=force_datafree
+            )
 
         # output activations
         if output:

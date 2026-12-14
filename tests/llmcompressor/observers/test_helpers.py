@@ -13,6 +13,7 @@ from llmcompressor.observers.helpers import (
     flatten_for_calibration,
     fuse_weight_observers,
 )
+from llmcompressor.observers.min_max import _get_min_max
 
 
 @pytest.mark.parametrize(
@@ -155,3 +156,78 @@ def test_fuse_weight_observers_can_scope_to_subgraph_modules():
     for layer in (scoped_attn.q_proj, scoped_attn.k_proj, scoped_attn.v_proj):
         assert layer.weight_observer.fusion_handler.is_fused
     assert not unrelated_attn.q_proj.weight_observer.fusion_handler.is_fused
+
+
+def test_flatten_for_calibration_attention_channel():
+    """Channel attention flattening matches (num_heads*head_dim, 1) qparam shape."""
+    value = torch.empty((3, 4, 5, 8))  # (batch, num_heads, seq_len, head_dim)
+    args = QuantizationArgs(
+        strategy="channel",
+        num_bits=8,
+        type="float",
+        symmetric=True,
+        scale_dtype=torch.uint8,
+    )
+    flattened = flatten_for_calibration(value, "v", args)
+
+    assert flattened.shape == (3 * 5, 4 * 8, 1, 1)
+
+    # min/max over observations and group dim yields the static scale shape,
+    # which must match the (num_kv_heads * head_dim, 1) shape initialized by
+    # compressed_tensors for channel attention quantization
+    min_vals, max_vals = _get_min_max(flattened)
+    assert min_vals.shape == (4 * 8, 1)
+    assert max_vals.shape == (4 * 8, 1)
+
+
+def test_flatten_for_calibration_attention_tensor_group():
+    """Tensor group attention flattening matches per-head group layout."""
+    value = torch.empty((3, 4, 5, 32))  # (batch, num_heads, seq_len, head_dim)
+    args = QuantizationArgs(
+        strategy="tensor_group",
+        group_size=32,
+        num_bits=8,
+        type="float",
+        symmetric=True,
+        scale_dtype=torch.uint8,
+    )
+    flattened = flatten_for_calibration(value, "k", args)
+
+    assert flattened.shape == (3 * 5, 4, 1, 32)
+
+    min_vals, max_vals = _get_min_max(flattened)
+    assert min_vals.shape == (4, 1)
+    assert max_vals.shape == (4, 1)
+
+
+def test_flatten_for_calibration_attention_tensor_group_invalid_head_dim():
+    """Tensor group attention with indivisible head_dim fails early."""
+    value = torch.empty((3, 4, 5, 30))  # head_dim=30 is not divisible by 32
+    args = QuantizationArgs(
+        strategy="tensor_group",
+        group_size=32,
+        num_bits=8,
+        type="float",
+    )
+
+    with pytest.raises(ValueError, match="divisible by group_size"):
+        flatten_for_calibration(value, "k", args)
+
+
+@pytest.mark.parametrize(
+    ("strategy", "expected_shape"),
+    [
+        ("tensor", (3 * 5, 1, 4 * 8)),
+        ("attn_head", (3 * 5, 4, 1, 1, 8)),
+    ],
+)
+def test_flatten_for_calibration_attention_existing_strategies(
+    strategy, expected_shape
+):
+    """Regression: tensor and attn_head attention flattening is unchanged."""
+    value = torch.empty((3, 4, 5, 8))  # (batch, num_heads, seq_len, head_dim)
+    args = QuantizationArgs(strategy=strategy, num_bits=8, type="float")
+
+    flattened = flatten_for_calibration(value, "v", args)
+
+    assert flattened.shape == expected_shape
