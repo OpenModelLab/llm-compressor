@@ -72,6 +72,10 @@ class ActivationRecorder:
             [value.reshape(-1, value.shape[-1]) for value in self.values], dim=0
         )
 
+    def row_count(self) -> int:
+        """How many rows :meth:`concatenated` would hold, without concatenating."""
+        return sum(value.numel() // value.shape[-1] for value in self.values)
+
 
 def _search_tokens(activations: torch.Tensor, limit: int) -> torch.Tensor:
     """Keep at most ``limit`` evenly spaced rows of a CPU activation matrix."""
@@ -218,8 +222,9 @@ def smooth_norm_linear(
 ) -> dict:
     """Smooth a norm and its consumers in place from the recorded norm output.
 
-    ``activations`` is ``[tokens, channels]`` on CPU; at most ``search_tokens``
-    evenly spaced rows take part in the search.
+    ``activations`` is ``[tokens, channels]`` on CPU. At most ``search_tokens``
+    evenly spaced rows take part in the search and in the applied statistics;
+    a non-positive ``search_tokens`` uses every row.
     """
     activations = _search_tokens(activations, search_tokens).to(
         norm.weight.device, torch.float32
@@ -227,18 +232,17 @@ def smooth_norm_linear(
     weights = [consumer.weight.detach().float() for consumer in consumers]
     if any(weight.shape[1] != activations.shape[1] for weight in weights):
         raise ValueError("a norm consumer does not read the norm output width")
+    # Like the reference, the consumers' weights are joined into one matrix for
+    # the search, so the loss compares the reconstruction of all their outputs
+    # together.
+    joined = torch.cat(weights, dim=0)
 
     def loss(alpha: float, beta: float) -> float:
-        return sum(
-            smooth_search.reconstruction_loss(activations, weight, alpha, beta)
-            for weight in weights
-        )
+        return smooth_search.reconstruction_loss(activations, joined, alpha, beta)
 
     result = smooth_search._search_candidates(loss)
     activation_max = activations.abs().amax(dim=0)
-    weight_max = torch.stack([weight.abs().amax(dim=0) for weight in weights]).amax(
-        dim=0
-    )
+    weight_max = joined.abs().amax(dim=0)
     scale = smooth_search.smooth_scale(
         activation_max, weight_max, result.alpha, result.beta
     )

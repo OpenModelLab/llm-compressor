@@ -24,8 +24,13 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
-from llmcompressor.modeling.deepseek_v41 import export as checkpoint_export
-from llmcompressor.modeling.deepseek_v41 import pipeline, reference_model, transforms
+from llmcompressor.modeling.deepseek_v41 import (
+    coverage,
+    export,
+    pipeline,
+    reference_model,
+    transforms,
+)
 
 from .conftest import OFFICIAL_INFERENCE_DIR, requires_official
 
@@ -163,7 +168,7 @@ def tiny_run(tmp_path_factory, official_module):
 
     with pytest.MonkeyPatch.context() as monkeypatch:
         monkeypatch.setattr(pipeline, "_forward_block", check_first_block)
-        monkeypatch.setattr(checkpoint_export, "_COPY_BUFFER_BYTES", 1024)
+        monkeypatch.setattr(export, "_COPY_BUFFER_BYTES", 1024)
         report = pipeline.run_pipeline(
             reference, calibration_ids, save_dir, pipeline.PipelineOptions(), tokenizer
         )
@@ -328,6 +333,14 @@ def test_pipeline_reports_the_smoothing_results(tiny_run):
         assert 0 < len(smoothed) == layer["experts_smoothed"] <= 8
         assert len(layer["expert_alpha"]) == 8
         assert all(0.0 <= alpha <= 1.0 for alpha in smoothed)
+        # Every expert reports how many calibration rows reached it; a null
+        # alpha is exactly an expert that no row reached.
+        assert len(layer["expert_tokens"]) == 8
+        assert all(
+            (alpha is None) == (rows == 0)
+            for alpha, rows in zip(layer["expert_alpha"], layer["expert_tokens"])
+        )
+        assert sum(layer["expert_tokens"]) > 0
         assert 0.0 <= layer["attn_norm"]["alpha"] <= 1.0
         assert 0.0 <= layer["query_norm"]["beta"] <= 1.0
 
@@ -412,6 +425,61 @@ def test_pipeline_parallel_loading_and_expert_workers_match_sequential(
     assert index == json.loads(
         (native_dir / "model.safetensors.index.json").read_text()
     )
+
+
+@requires_official
+def test_pipeline_leaves_experts_below_the_token_threshold_unsmoothed(
+    tiny_run, tmp_path
+):
+    """An expert with fewer calibration rows than the threshold keeps its weights."""
+    native, native_dir, native_report = tiny_run
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(native_dir)
+    reference = reference_model.build_reference_model(
+        native.checkpoint, tokenizer=tokenizer, max_seq_len=64, software_mxfp=True
+    )
+    threshold = 2
+    report = pipeline.run_pipeline(
+        reference,
+        _calibration_ids(native.args.vocab_size),
+        tmp_path,
+        pipeline.PipelineOptions(min_expert_tokens=threshold),
+        tokenizer,
+    )
+    for expected, actual in zip(native_report["layers"], report["layers"]):
+        assert actual["expert_tokens"] == expected["expert_tokens"]
+        for rows, alpha_before, alpha_after in zip(
+            expected["expert_tokens"], expected["expert_alpha"], actual["expert_alpha"]
+        ):
+            if rows < threshold:
+                assert alpha_after is None
+            else:
+                # The same rows give the same alpha as without the threshold.
+                assert alpha_after == alpha_before
+        assert actual["experts_smoothed"] == sum(
+            alpha is not None for alpha in actual["expert_alpha"]
+        )
+    assert report["options"]["min_expert_tokens"] == threshold
+
+
+@requires_official
+def test_coverage_counts_match_the_pipeline_report(tiny_run):
+    """The screen counts the first block exactly and keeps every block's fan-out."""
+    native, native_dir, native_report = tiny_run
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(native_dir)
+    reference = reference_model.build_reference_model(
+        native.checkpoint, tokenizer=tokenizer, max_seq_len=64
+    )
+    ids = _calibration_ids(native.args.vocab_size)
+    layers = coverage.count_expert_tokens(reference, ids, pipeline.PipelineOptions())
+    totals = [coverage.token_totals(table) for table in layers]
+    # The first block sees the same input states, so its counts are identical.
+    assert totals[0] == native_report["layers"][0]["expert_tokens"]
+    for table, recorded in zip(layers, native_report["layers"]):
+        # Later blocks start from unsmoothed states, so individual experts can
+        # differ; every token still fans out to the same number of experts.
+        assert sum(map(sum, table)) == sum(recorded["expert_tokens"])
+        assert len(table) == len(ids)
+        assert all(len(sample) == len(recorded["expert_tokens"]) for sample in table)
 
 
 @requires_official

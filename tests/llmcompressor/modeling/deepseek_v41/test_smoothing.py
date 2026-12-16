@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from llmcompressor.modeling.deepseek_v41 import smoothing
+from llmcompressor.modifiers.transform.flex_smooth import search as smooth_search
 
 ALPHA_GRID = tuple(round(index / 20, 2) for index in range(21))
 
@@ -111,6 +112,27 @@ def test_norm_linear_smoothing_keeps_the_float_output():
         (activations * norm.weight) @ consumer.weight.T for consumer in consumers
     )
     assert ((produced - expected).norm() / expected.norm()).item() < 1e-4
+
+
+def test_norm_linear_search_joins_the_consumers_like_the_reference():
+    generator = torch.Generator().manual_seed(3)
+    tokens, width = 64, 128
+    activations = torch.randn(tokens, width, generator=generator)
+    consumers = [
+        torch.nn.Linear(width, 32, bias=False),
+        torch.nn.Linear(width, 128, bias=False),
+    ]
+    for consumer in consumers:
+        consumer.weight.data.normal_(0.0, 0.05, generator=generator)
+    joined = torch.cat([c.weight.detach().float() for c in consumers], dim=0)
+    expected = smooth_search.search_alpha_beta(activations, joined)
+
+    result = smoothing.smooth_norm_linear(
+        torch.nn.RMSNorm(width), consumers, activations
+    )
+
+    assert result["alpha"] == expected.alpha
+    assert result["beta"] == expected.beta
 
 
 def test_search_keeps_evenly_spaced_rows_only():

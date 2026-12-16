@@ -121,6 +121,15 @@ def parse_args() -> argparse.Namespace:
         help="read each layer's weights when it is hydrated instead of one layer ahead",
     )
     parser.add_argument(
+        "--min-expert-tokens",
+        type=int,
+        default=1,
+        help=(
+            "smallest number of calibration rows an expert must receive to be "
+            "smoothed; an expert below it keeps its weights (default: 1)"
+        ),
+    )
+    parser.add_argument(
         "--expert-step",
         type=int,
         default=50,
@@ -136,7 +145,7 @@ def parse_args() -> argparse.Namespace:
         "--search-tokens",
         type=int,
         default=8192,
-        help="rows per norm used by the search",
+        help="rows per norm used by the search and its statistics; 0 uses all rows",
     )
     parser.add_argument(
         "--trust-remote-code",
@@ -151,13 +160,15 @@ def parse_args() -> argparse.Namespace:
             args.max_seq_length,
             args.expert_step,
             args.search_step,
-            args.search_tokens,
             args.load_workers,
+            args.min_expert_tokens,
         )
     ):
         parser.error(
             "sample, sequence length, search and loading budgets must be positive"
         )
+    if args.search_tokens < 0:
+        parser.error("--search-tokens must not be negative")
     expert_devices = tuple(
         device.strip() for device in args.expert_devices.split(",") if device.strip()
     )
@@ -205,6 +216,7 @@ def main() -> None:
         load_workers=args.load_workers,
         prefetch=not args.no_prefetch,
         expert_devices=args.expert_devices,
+        min_expert_tokens=args.min_expert_tokens,
     )
     report = pipeline.run_pipeline(
         reference, calibration_ids, args.save_dir, options, tokenizer=tokenizer

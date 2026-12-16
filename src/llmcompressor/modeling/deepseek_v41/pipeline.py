@@ -71,7 +71,9 @@ class PipelineOptions:
     INT4 quantizations; the work stays on ``device`` when it is empty.
     ``load_workers`` threads read and host-decode the weights of a layer, and
     ``prefetch`` does that for the next layer while the current one is
-    processed.
+    processed. ``min_expert_tokens`` is the smallest number of calibration
+    rows an expert must receive to be smoothed: an expert below it keeps its
+    weights and is reported with a null alpha. Its count is still reported.
     """
 
     device: str = "cpu"
@@ -81,6 +83,7 @@ class PipelineOptions:
     load_workers: int = 8
     prefetch: bool = True
     expert_devices: tuple[str, ...] = ()
+    min_expert_tokens: int = 1
 
 
 @dataclass
@@ -88,6 +91,8 @@ class LayerReport:
     layer: int
     experts_smoothed: int
     expert_alpha: list[float | None] = field(default_factory=list)
+    # Calibration rows that reached each routed expert in the search forward.
+    expert_tokens: list[int] = field(default_factory=list)
     attn_norm: dict | None = None
     query_norm: dict | None = None
 
@@ -294,16 +299,23 @@ def _norm_consumers(attn) -> list:
 def _search_experts(
     experts, expert_inputs, expert_ups, options: PipelineOptions, workers
 ):
-    """The search result of each expert, or ``None`` where no token reached it.
+    """The search result of each expert, or ``None`` where it is not smoothed.
 
     With worker processes, each expert's search runs on a worker device and
     only the chosen scale comes back; the weights are then smoothed on the
-    calibration device.
+    calibration device. An expert that received fewer than
+    ``options.min_expert_tokens`` calibration rows is left unsmoothed, since
+    the scale searched from so few rows is unreliable.
     """
+    due = [
+        recorder.row_count() >= options.min_expert_tokens for recorder in expert_inputs
+    ]
     searched = []
     if workers is None:
-        for expert, recorder, up_recorder in zip(experts, expert_inputs, expert_ups):
-            if not recorder.values:
+        for active, expert, recorder, up_recorder in zip(
+            due, experts, expert_inputs, expert_ups
+        ):
+            if not active:
                 searched.append(None)
                 continue
             searched.append(
@@ -320,8 +332,10 @@ def _search_experts(
         return searched
 
     def jobs():
-        for expert, recorder, up_recorder in zip(experts, expert_inputs, expert_ups):
-            if recorder.values:
+        for active, expert, recorder, up_recorder in zip(
+            due, experts, expert_inputs, expert_ups
+        ):
+            if active:
                 yield (
                     recorder.concatenated(),
                     expert.w2.weight.detach().cpu(),
@@ -331,8 +345,8 @@ def _search_experts(
                 )
 
     results = iter(workers.map(_search_expert, jobs()))
-    for recorder in expert_inputs:
-        searched.append(next(results) if recorder.values else None)
+    for active in due:
+        searched.append(next(results) if active else None)
     return searched
 
 
@@ -383,8 +397,9 @@ def _smooth_block(
 
     report = LayerReport(layer=block.layer_id, experts_smoothed=0)
     searched = _search_experts(experts, expert_inputs, expert_ups, options, workers)
-    for expert, result in zip(experts, searched):
+    for expert, result, recorder in zip(experts, searched, expert_inputs):
         report.expert_alpha.append(result["alpha"] if result else None)
+        report.expert_tokens.append(recorder.row_count())
         if result is not None:
             smoothing.apply_up_down(
                 expert.w3,
@@ -591,6 +606,8 @@ def run_pipeline(
     args = reference.args
     if not calibration_ids or any(ids.numel() == 0 for ids in calibration_ids):
         raise ValueError("calibration requires non-empty token sequences")
+    if options.min_expert_tokens < 1:
+        raise ValueError("min_expert_tokens must be at least 1")
     scope = QuantScope(expert_step=options.expert_step)
     writer = CheckpointWriter(save_dir)
     device = torch.device(options.device)
