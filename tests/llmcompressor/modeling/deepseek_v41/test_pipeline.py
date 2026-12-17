@@ -28,6 +28,7 @@ from llmcompressor.modeling.deepseek_v41 import (
     coverage,
     export,
     pipeline,
+    r13,
     reference_model,
     transforms,
 )
@@ -372,6 +373,87 @@ def test_pipeline_software_mxfp_matches_native_cpu(tiny_run, tmp_path):
             rtol=0,
             msg=name,
         )
+
+
+@requires_official
+def test_r13_partial_export(tiny_run, tmp_path, monkeypatch):
+    native, native_dir, _ = tiny_run
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(native_dir)
+
+    def run(name, selected):
+        reference = reference_model.build_reference_model(
+            native.checkpoint, tokenizer=tokenizer, max_seq_len=64, software_mxfp=True
+        )
+        directory = tmp_path / name
+        pipeline.run_pipeline(
+            reference,
+            _calibration_ids(native.args.vocab_size),
+            directory,
+            pipeline.PipelineOptions(expert_int8_layers=selected, expert_search="full"),
+            tokenizer,
+        )
+        return directory
+
+    base = run("r12", (1, 4))
+    full = run("full", (1, 3, 4))
+    output = tmp_path / "r13"
+    prefix = "layers.3.ffn.experts."
+    # Force a scale across a shard boundary and keep an untouched main shard.
+    index = json.loads((base / r13.INDEX).read_text())
+    mapping = index["weight_map"]
+    scale = prefix + "0.w2.weight_scale"
+    shard = mapping[scale]
+    with safe_open(base / shard, framework="pt") as f:
+        tensors = {k: f.get_tensor(k).clone() for k in f.keys()}
+    for key, name in (
+        (scale, "split.safetensors"),
+        ("layers.1.attn_norm.weight", "other.safetensors"),
+    ):
+        save_file({key: tensors.pop(key)}, base / name)
+        mapping[key] = name
+    save_file(tensors, base / shard, metadata={"format": "pt"})
+    (base / r13.INDEX).write_text(json.dumps(index))
+    before = {
+        p.relative_to(base): p.read_bytes() for p in base.rglob("*") if p.is_file()
+    }
+    r13.build(native.checkpoint, base, output, layer=3, previous=(1, 4))
+    assert all((base / name).read_bytes() == data for name, data in before.items())
+    for name in ("other.safetensors", "model-engram-00001.safetensors"):
+        assert (base / name).samefile(output / name)
+    for name in (shard, r13.INDEX, r13.REPORT, "config.json"):
+        assert not (base / name).samefile(output / name)
+    assert not (output / "split.safetensors").exists()
+    assert json.loads((output / "config.json").read_text()) == json.loads(
+        (full / "config.json").read_text()
+    )
+    old, actual, expected = _load(base), _load(output), _load(full)
+    assert actual.keys() == expected.keys()
+    for key, value in actual.items():
+        reference = expected[key] if key.startswith(prefix) else old[key]
+        assert torch.equal(value.view(torch.uint8), reference.view(torch.uint8)), key
+    report = json.loads((output / r13.REPORT).read_text())
+    assert report["options"]["expert_int8_layers"] == [1, 3, 4]
+    assert report["layers"][3]["experts_smoothed"] == 0
+    assert json.loads((output / r13.INDEX).read_text())["metadata"][
+        "total_size"
+    ] == sum(t.nbytes for t in actual.values())
+    with pytest.raises(FileExistsError):
+        r13.build(native.checkpoint, base, output, layer=3, previous=(1, 4))
+    with pytest.raises(ValueError, match="Unexpected r12 INT8"):
+        r13.build(native.checkpoint, base, tmp_path / "invalid")
+
+    def fail_link(*args):
+        raise OSError("hard links unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(r13.os, "link", fail_link)
+        with pytest.raises(OSError, match="hard links unavailable"):
+            r13.build(
+                native.checkpoint, base, tmp_path / "failed", layer=3, previous=(1, 4)
+            )
+    assert not (tmp_path / "failed").exists()
+    assert not list(tmp_path.glob(".r13-*"))
+    assert all((base / name).read_bytes() == data for name, data in before.items())
 
 
 def test_expert_int8_targets_are_disjoint():
