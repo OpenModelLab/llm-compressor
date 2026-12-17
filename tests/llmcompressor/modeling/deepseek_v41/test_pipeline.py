@@ -375,8 +375,9 @@ def test_pipeline_software_mxfp_matches_native_cpu(tiny_run, tmp_path):
 
 
 @requires_official
+@pytest.mark.parametrize("expert_search", ["w2", "full"])
 def test_pipeline_parallel_loading_and_expert_workers_match_sequential(
-    tiny_run, tmp_path
+    tiny_run, tmp_path, expert_search
 ):
     """Reading ahead, threaded decoding and worker processes change where the work runs.
 
@@ -395,36 +396,49 @@ def test_pipeline_parallel_loading_and_expert_workers_match_sequential(
         return report, save_dir
 
     # One reading thread, nothing read ahead: the original sequential loading.
-    _, sequential_dir = run(
-        "sequential", pipeline.PipelineOptions(load_workers=1, prefetch=False)
+    options = pipeline.PipelineOptions(expert_search=expert_search)
+    sequential_report, sequential_dir = run(
+        "sequential", dataclasses.replace(options, load_workers=1, prefetch=False)
     )
     # ``tiny_run`` already read every layer ahead with the default thread count.
     report, workers_dir = run(
-        "workers", pipeline.PipelineOptions(expert_devices=("cpu", "cpu"))
+        "workers", dataclasses.replace(options, expert_devices=("cpu", "cpu"))
     )
 
-    assert report["layers"] == native_report["layers"]
+    assert report["layers"] == sequential_report["layers"]
+    assert report["options"]["expert_search"] == expert_search
+    if expert_search == "w2":
+        assert report["layers"] == native_report["layers"]
+    else:
+        for layer in report["layers"]:
+            assert len(layer["expert_rerank"]) == len(layer["expert_alpha"])
+            for alpha, info in zip(layer["expert_alpha"], layer["expert_rerank"]):
+                if alpha is None:
+                    assert info is None
+                    continue
+                losses = {c["alpha"]: c["loss"] for c in info["candidates"]}
+                assert 0 in losses and info["coarse_alpha"] in losses
+                assert losses[alpha] == min(losses.values())
     assert report["options"]["expert_devices"] == ["cpu", "cpu"]
-    expected, sequential, parallel = (
-        _load(native_dir),
-        _load(sequential_dir),
-        _load(workers_dir),
-    )
-    assert parallel.keys() == sequential.keys() == expected.keys()
-    for name in expected:
-        for actual in (sequential[name], parallel[name]):
+    expected = _load(sequential_dir)
+    index = (sequential_dir / "model.safetensors.index.json").read_text()
+    compare_dirs = [workers_dir]
+    if expert_search == "w2":
+        compare_dirs.append(native_dir)
+    for directory in compare_dirs:
+        actual = _load(directory)
+        assert actual.keys() == expected.keys()
+        assert json.loads(index) == json.loads(
+            (directory / "model.safetensors.index.json").read_text()
+        )
+        for name in expected:
             torch.testing.assert_close(
-                actual.view(torch.uint8),
+                actual[name].view(torch.uint8),
                 expected[name].view(torch.uint8),
                 atol=0,
                 rtol=0,
                 msg=name,
             )
-    # The shards hold the same tensors in the same order.
-    index = json.loads((workers_dir / "model.safetensors.index.json").read_text())
-    assert index == json.loads(
-        (native_dir / "model.safetensors.index.json").read_text()
-    )
 
 
 @requires_official

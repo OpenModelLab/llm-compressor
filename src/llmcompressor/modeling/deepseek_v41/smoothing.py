@@ -28,7 +28,7 @@ only and ``norm-linear`` to ``attn_norm`` and ``attn.q_norm`` only.
 import math
 
 import torch
-from compressed_tensors.quantization import QuantizationArgs
+from compressed_tensors.quantization import QuantizationArgs, quantize
 
 from llmcompressor.modifiers.quantization.ssz.observer import _ssz_qparams
 from llmcompressor.modifiers.transform.flex_smooth import search as smooth_search
@@ -39,6 +39,7 @@ INT4_PER_CHANNEL = QuantizationArgs(
 INT4_MAX = 7
 INT4_MIN = -8
 SCALE_FLOOR = 1e-5
+EXPERT_ALPHAS = tuple(i / 20 for i in range(21))
 
 
 class ActivationRecorder:
@@ -92,6 +93,18 @@ def _int4_fake_quant(weight: torch.Tensor, step: int) -> torch.Tensor:
     return codes * scale
 
 
+def _export_int4(weight: torch.Tensor, step: int) -> torch.Tensor:
+    """Fit and round in the export dtype, then reconstruct in FP32."""
+    scale, zero = _ssz_qparams(weight, INT4_PER_CHANNEL, step)
+    codes = quantize(weight, scale, zero, INT4_PER_CHANNEL)
+    return codes.float() * scale.float()
+
+
+def _token_int8(value: torch.Tensor) -> torch.Tensor:
+    # A zero row (e.g. a zero routing weight) has no quantization error.
+    return torch.where(value == 0, 0.0, smooth_search._row_int8(value))
+
+
 def search_up_down_alpha(
     activations: torch.Tensor,
     weight: torch.Tensor,
@@ -118,8 +131,7 @@ def search_up_down_alpha(
     reference = golden.square().mean().sqrt().clamp_min(torch.finfo(torch.float32).eps)
 
     losses = []
-    for index in range(21):
-        alpha = round(index / 20, 2)
+    for alpha in EXPERT_ALPHAS:
         scale = magnitude.pow(alpha).clamp_min(SCALE_FLOOR)
         scaled_activations = activations / scale
         if swiglu_limit > 0:
@@ -128,15 +140,14 @@ def search_up_down_alpha(
                 torch.minimum(up_magnitude, swiglu_limit * scale) / clamped_up
             )
         quantized = (
-            smooth_search._row_int8(scaled_activations)
-            @ _int4_fake_quant(weight * scale, step).T
+            _token_int8(scaled_activations) @ _int4_fake_quant(weight * scale, step).T
         )
         losses.append(((quantized - golden).square().mean().sqrt() / reference).item())
     best_loss, best_alpha = math.inf, 0.0
     for index, loss in enumerate(losses):
         # Later candidates tie-win, so the larger alpha is kept on equal loss.
         if math.isfinite(loss) and loss <= best_loss:
-            best_loss, best_alpha = loss, round(index / 20, 2)
+            best_loss, best_alpha = loss, EXPERT_ALPHAS[index]
     if not math.isfinite(best_loss):
         raise smooth_search.NoFiniteCandidateError(
             "up-down search has no finite candidate"
@@ -171,6 +182,52 @@ def search_up_down(
     )
     scale = activations.abs().mean(dim=0).pow(alpha).clamp_min(SCALE_FLOOR)
     return {"alpha": alpha, "scale": scale.cpu(), "losses": losses}
+
+
+@torch.no_grad()
+def rerank_expert(
+    coarse, activations, w2, x, routes, w1, w3, swiglu_limit, expert_step
+) -> dict:
+    """Re-score the best three w2 candidates and identity on the same routed rows."""
+    losses = coarse["losses"]
+    finite = [i for i, loss in enumerate(losses) if math.isfinite(loss)]
+    best = sorted(finite, key=lambda i: (losses[i], -i))[:3]
+    activations = activations.to(w2.device, torch.float32)
+    magnitude = activations.abs().mean(dim=0)
+    golden = activations @ w2.float().T
+    reference = golden.square().mean().sqrt().clamp_min(torch.finfo(torch.float32).eps)
+
+    # w1 and the input quantizer are independent of the candidate scale.
+    inputs = _token_int8(x.to(w2.device, torch.float32))
+    gate = inputs @ _export_int4(w1, expert_step).T
+    if swiglu_limit > 0:
+        gate.clamp_(max=swiglu_limit)
+    gate = torch.nn.functional.silu(gate)
+    routes = routes.to(w2.device, torch.float32)
+    candidates = []
+    for index in sorted({0, *best}):
+        alpha = EXPERT_ALPHAS[index]
+        scale = magnitude.pow(alpha).clamp_min(SCALE_FLOOR)
+        # Round the smoothed matrices exactly as apply_up_down does on copy_.
+        up_weight = (w3.float() / scale[:, None]).to(w3.dtype)
+        down_weight = (w2.float() * scale).to(w2.dtype)
+        up = inputs @ _export_int4(up_weight, expert_step).T
+        if swiglu_limit > 0:
+            up.clamp_(-swiglu_limit, swiglu_limit)
+        hidden = _token_int8(gate * up * routes)
+        output = hidden @ _export_int4(down_weight, expert_step).T
+        loss = ((output - golden).square().mean().sqrt() / reference).item()
+        if math.isfinite(loss):
+            candidates.append({"alpha": alpha, "loss": loss})
+    if not candidates:
+        raise smooth_search.NoFiniteCandidateError("no finite expert reconstruction")
+    winner = min(candidates, key=lambda item: (item["loss"], -item["alpha"]))
+    alpha = winner["alpha"]
+    return {
+        "alpha": alpha,
+        "scale": magnitude.pow(alpha).clamp_min(SCALE_FLOOR).cpu(),
+        "rerank": {"coarse_alpha": coarse["alpha"], "candidates": candidates},
+    }
 
 
 @torch.no_grad()

@@ -121,6 +121,12 @@ def parse_args() -> argparse.Namespace:
         help="read each layer's weights when it is hydrated instead of one layer ahead",
     )
     parser.add_argument(
+        "--expert-search",
+        choices=("w2", "full"),
+        default="w2",
+        help="full reranks the best three w2 candidates and alpha=0 on the full expert",
+    )
+    parser.add_argument(
         "--min-expert-tokens",
         type=int,
         default=1,
@@ -133,7 +139,7 @@ def parse_args() -> argparse.Namespace:
         "--expert-step",
         type=int,
         default=50,
-        help="SSZ iterations of the final INT4 weights",
+        help="SSZ iterations for full-expert reranking and final INT4 weights",
     )
     parser.add_argument(
         "--search-step",
@@ -217,6 +223,7 @@ def main() -> None:
         prefetch=not args.no_prefetch,
         expert_devices=args.expert_devices,
         min_expert_tokens=args.min_expert_tokens,
+        expert_search=args.expert_search,
     )
     report = pipeline.run_pipeline(
         reference, calibration_ids, args.save_dir, options, tokenizer=tokenizer

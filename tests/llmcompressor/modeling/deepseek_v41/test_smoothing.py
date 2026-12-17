@@ -6,8 +6,9 @@
 
 import pytest
 import torch
+from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
 
-from llmcompressor.modeling.deepseek_v41 import smoothing
+from llmcompressor.modeling.deepseek_v41 import export, smoothing
 from llmcompressor.modifiers.transform.flex_smooth import search as smooth_search
 
 ALPHA_GRID = tuple(round(index / 20, 2) for index in range(21))
@@ -79,6 +80,53 @@ def test_up_down_search_scores_the_fixed_swiglu_clamp():
     golden = activations @ weight.T
     loss = (expected - golden).square().mean().sqrt() / golden.square().mean().sqrt()
     assert abs(losses[-1] - loss.item()) < 1e-6
+
+
+@pytest.mark.parametrize("limit", [0.0, 0.5])
+def test_full_expert_scores_match_exported_int4(limit):
+    """Check the shortlist against real packed weights and nonuniform routing."""
+    rng = torch.Generator().manual_seed(13)
+    x = torch.randn(12, 32, generator=rng)
+    x[0].zero_()
+    routes = torch.rand(12, 1, generator=rng)
+    w1, w2, w3 = (torch.randn(32, 32, generator=rng).bfloat16() for _ in range(3))
+
+    def swiglu(gate, up):
+        if limit:
+            gate = gate.clamp(max=limit)
+            up = up.clamp(-limit, limit)
+        return torch.nn.functional.silu(gate) * up * routes
+
+    def int8(value):
+        scale = value.abs().amax(dim=1, keepdim=True).clamp_min(1e-12) / 127
+        return (value / scale).round().clamp(-127, 127) * scale
+
+    scope = export.QuantScope(expert_step=50)
+
+    def packed(weight):
+        name = "layers.0.ffn.experts.0.w1"
+        tensors = export.quantized_state(name, weight, scope.scheme_for(name))
+        codes = unpack_from_int32(
+            tensors[name + ".weight_packed"], 4, tensors[name + ".weight_shape"]
+        )
+        return codes.float() * tensors[name + ".weight_scale"].float()
+
+    activations = swiglu(x @ w1.float().T, x @ w3.float().T)
+    golden = activations @ w2.float().T
+    # A tied coarse cutoff must prefer the larger alpha. Identity is extra.
+    coarse = {"alpha": 0.2, "losses": [4, 3, 3, 2, 1] + [5] * 16}
+    result = smoothing.rerank_expert(
+        coarse, activations, w2, x, routes, w1, w3, limit, 50
+    )
+    candidates = result["rerank"]["candidates"]
+    assert [c["alpha"] for c in candidates] == [0, 0.1, 0.15, 0.2]
+    gate = int8(x) @ packed(w1).T
+    for candidate in candidates:
+        scale = activations.abs().mean(0).pow(candidate["alpha"]).clamp_min(1e-5)
+        up = int8(x) @ packed((w3 / scale[:, None]).bfloat16()).T
+        output = int8(swiglu(gate, up)) @ packed((w2 * scale).bfloat16()).T
+        loss = (output - golden).norm() / golden.norm()
+        assert candidate["loss"] == pytest.approx(loss.item(), abs=1e-6)
 
 
 def test_up_down_smoothing_without_tokens_is_skipped():

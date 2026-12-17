@@ -74,6 +74,7 @@ class PipelineOptions:
     processed. ``min_expert_tokens`` is the smallest number of calibration
     rows an expert must receive to be smoothed: an expert below it keeps its
     weights and is reported with a null alpha. Its count is still reported.
+    "full" reranks the w2 shortlist with all three projections at expert_step.
     """
 
     device: str = "cpu"
@@ -84,6 +85,7 @@ class PipelineOptions:
     prefetch: bool = True
     expert_devices: tuple[str, ...] = ()
     min_expert_tokens: int = 1
+    expert_search: str = "w2"
 
 
 @dataclass
@@ -93,6 +95,7 @@ class LayerReport:
     expert_alpha: list[float | None] = field(default_factory=list)
     # Calibration rows that reached each routed expert in the search forward.
     expert_tokens: list[int] = field(default_factory=list)
+    expert_rerank: list[dict | None] = field(default_factory=list)
     attn_norm: dict | None = None
     query_norm: dict | None = None
 
@@ -129,14 +132,32 @@ def _convert(value, to_bytes: bool):
     return convert(value)
 
 
-def _search_expert(device, activations, weight, up_outputs, search_step, swiglu_limit):
+def _search_expert(
+    device, activations, weight, up_outputs, search_step, swiglu_limit, full
+):
     """Worker job: search the ``up-down`` scale of one expert on ``device``."""
-    return smoothing.search_up_down(
+    weight = weight.to(device)
+    activations = activations.to(device, torch.float32)
+    coarse = smoothing.search_up_down(
         activations,
-        weight.to(device).float(),
+        weight.float(),
         search_step=search_step,
         up_outputs=up_outputs,
         swiglu_limit=swiglu_limit,
+    )
+    if full is None:
+        return coarse
+    x, routes, w1, w3, expert_step = full
+    return smoothing.rerank_expert(
+        coarse,
+        activations,
+        weight,
+        x,
+        routes,
+        w1.to(device),
+        w3.to(device),
+        swiglu_limit,
+        expert_step,
     )
 
 
@@ -296,13 +317,29 @@ def _norm_consumers(attn) -> list:
     return consumers
 
 
+class _RoutedInputs:
+    """Capture the exact rows and router weights passed to one routed expert."""
+
+    def __init__(self):
+        self.inputs = smoothing.ActivationRecorder()
+        self.routes = smoothing.ActivationRecorder()
+
+    def __call__(self, module, args, kwargs):
+        x = args[0]
+        weights = args[1] if len(args) > 1 else kwargs.get("weights")
+        self.inputs.record(x)
+        if weights is None:
+            weights = x.new_ones((x.shape[0], 1))
+        self.routes.record(weights.reshape(-1, 1))
+
+
 def _search_experts(
-    experts, expert_inputs, expert_ups, options: PipelineOptions, workers
+    experts, expert_inputs, expert_ups, routed, options: PipelineOptions, workers
 ):
     """The search result of each expert, or ``None`` where it is not smoothed.
 
     With worker processes, each expert's search runs on a worker device and
-    only the chosen scale comes back; the weights are then smoothed on the
+    the scale and diagnostics come back; the weights are then smoothed on the
     calibration device. An expert that received fewer than
     ``options.min_expert_tokens`` calibration rows is left unsmoothed, since
     the scale searched from so few rows is unreliable.
@@ -310,44 +347,40 @@ def _search_experts(
     due = [
         recorder.row_count() >= options.min_expert_tokens for recorder in expert_inputs
     ]
-    searched = []
-    if workers is None:
-        for active, expert, recorder, up_recorder in zip(
-            due, experts, expert_inputs, expert_ups
-        ):
-            if not active:
-                searched.append(None)
-                continue
-            searched.append(
-                smoothing.search_up_down(
-                    recorder.concatenated(),
-                    expert.w2.weight.detach().float(),
-                    search_step=options.search_step,
-                    up_outputs=(
-                        up_recorder.concatenated() if up_recorder is not None else None
-                    ),
-                    swiglu_limit=expert.swiglu_limit,
-                )
-            )
-        return searched
+
+    def weight(module):
+        tensor = module.weight.detach()
+        return tensor.cpu() if workers is not None else tensor
 
     def jobs():
-        for active, expert, recorder, up_recorder in zip(
-            due, experts, expert_inputs, expert_ups
+        for active, expert, recorder, up_recorder, route in zip(
+            due, experts, expert_inputs, expert_ups, routed
         ):
-            if active:
-                yield (
-                    recorder.concatenated(),
-                    expert.w2.weight.detach().cpu(),
-                    up_recorder.concatenated() if up_recorder is not None else None,
-                    options.search_step,
-                    expert.swiglu_limit,
+            if not active:
+                continue
+            full = None
+            if route is not None:
+                full = (
+                    route.inputs.concatenated(),
+                    route.routes.concatenated(),
+                    weight(expert.w1),
+                    weight(expert.w3),
+                    options.expert_step,
                 )
+            yield (
+                recorder.concatenated(),
+                weight(expert.w2),
+                up_recorder.concatenated() if up_recorder is not None else None,
+                options.search_step,
+                expert.swiglu_limit,
+                full,
+            )
 
-    results = iter(workers.map(_search_expert, jobs()))
-    for active in due:
-        searched.append(next(results) if active else None)
-    return searched
+    if workers is None:
+        results = (_search_expert(options.device, *job) for job in jobs())
+    else:
+        results = iter(workers.map(_search_expert, jobs()))
+    return [next(results) if active else None for active in due]
 
 
 def _smooth_block(
@@ -367,6 +400,9 @@ def _smooth_block(
         smoothing.ActivationRecorder(),
     )
     expert_inputs = [smoothing.ActivationRecorder() for _ in experts]
+    routed = [
+        _RoutedInputs() if options.expert_search == "full" else None for _ in experts
+    ]
     expert_ups = [
         smoothing.ActivationRecorder() if expert.swiglu_limit > 0 else None
         for expert in experts
@@ -375,7 +411,11 @@ def _smooth_block(
         attn.wq_a.register_forward_pre_hook(attn_recorder),
         attn.wq_b.register_forward_pre_hook(query_recorder),
     ]
-    for expert, recorder, up_recorder in zip(experts, expert_inputs, expert_ups):
+    for expert, recorder, up_recorder, route in zip(
+        experts, expert_inputs, expert_ups, routed
+    ):
+        if route is not None:
+            handles.append(expert.register_forward_pre_hook(route, with_kwargs=True))
         handles.append(expert.w2.register_forward_pre_hook(recorder))
         if up_recorder is not None:
             handles.append(expert.w3.register_forward_hook(up_recorder.record_output))
@@ -396,10 +436,14 @@ def _smooth_block(
             handle.remove()
 
     report = LayerReport(layer=block.layer_id, experts_smoothed=0)
-    searched = _search_experts(experts, expert_inputs, expert_ups, options, workers)
+    searched = _search_experts(
+        experts, expert_inputs, expert_ups, routed, options, workers
+    )
     for expert, result, recorder in zip(experts, searched, expert_inputs):
         report.expert_alpha.append(result["alpha"] if result else None)
         report.expert_tokens.append(recorder.row_count())
+        if options.expert_search == "full":
+            report.expert_rerank.append(result["rerank"] if result else None)
         if result is not None:
             smoothing.apply_up_down(
                 expert.w3,
@@ -608,6 +652,8 @@ def run_pipeline(
         raise ValueError("calibration requires non-empty token sequences")
     if options.min_expert_tokens < 1:
         raise ValueError("min_expert_tokens must be at least 1")
+    if options.expert_search not in ("w2", "full"):
+        raise ValueError("expert_search must be 'w2' or 'full'")
     scope = QuantScope(expert_step=options.expert_step)
     writer = CheckpointWriter(save_dir)
     device = torch.device(options.device)
@@ -616,10 +662,11 @@ def run_pipeline(
     inverse_stream = transforms.inverse(stream)
     reference.shared.device = options.device
     logger.info(
-        "DeepSeek V4.1 calibration device={} software_mxfp={} layers={}",
+        "DeepSeek V4.1 run device={} software_mxfp={} layers={} expert_search={}",
         device,
         reference.software_mxfp,
         args.n_layers,
+        options.expert_search,
     )
 
     with torch.no_grad():
