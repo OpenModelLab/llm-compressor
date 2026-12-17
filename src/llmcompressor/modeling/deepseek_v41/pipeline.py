@@ -86,6 +86,7 @@ class PipelineOptions:
     expert_devices: tuple[str, ...] = ()
     min_expert_tokens: int = 1
     expert_search: str = "w2"
+    expert_int8_layers: tuple[int, ...] = ()
 
 
 @dataclass
@@ -317,6 +318,19 @@ def _norm_consumers(attn) -> list:
     return consumers
 
 
+class _ExpertRowCount:
+    """Keep coverage statistics without copying activations for INT8 experts."""
+
+    def __init__(self):
+        self.rows = 0
+
+    def __call__(self, module, args):
+        self.rows += args[0].numel() // args[0].shape[-1]
+
+    def row_count(self):
+        return self.rows
+
+
 class _RoutedInputs:
     """Capture the exact rows and router weights passed to one routed expert."""
 
@@ -399,12 +413,15 @@ def _smooth_block(
         smoothing.ActivationRecorder(),
         smoothing.ActivationRecorder(),
     )
-    expert_inputs = [smoothing.ActivationRecorder() for _ in experts]
+    int8 = block.layer_id in options.expert_int8_layers
+    recorder_type = _ExpertRowCount if int8 else smoothing.ActivationRecorder
+    expert_inputs = [recorder_type() for _ in experts]
     routed = [
-        _RoutedInputs() if options.expert_search == "full" else None for _ in experts
+        _RoutedInputs() if not int8 and options.expert_search == "full" else None
+        for _ in experts
     ]
     expert_ups = [
-        smoothing.ActivationRecorder() if expert.swiglu_limit > 0 else None
+        smoothing.ActivationRecorder() if not int8 and expert.swiglu_limit > 0 else None
         for expert in experts
     ]
     handles = [
@@ -436,8 +453,12 @@ def _smooth_block(
             handle.remove()
 
     report = LayerReport(layer=block.layer_id, experts_smoothed=0)
-    searched = _search_experts(
-        experts, expert_inputs, expert_ups, routed, options, workers
+    searched = (
+        [None] * len(experts)
+        if int8
+        else _search_experts(
+            experts, expert_inputs, expert_ups, routed, options, workers
+        )
     )
     for expert, result, recorder in zip(experts, searched, expert_inputs):
         report.expert_alpha.append(result["alpha"] if result else None)
@@ -654,7 +675,15 @@ def run_pipeline(
         raise ValueError("min_expert_tokens must be at least 1")
     if options.expert_search not in ("w2", "full"):
         raise ValueError("expert_search must be 'w2' or 'full'")
-    scope = QuantScope(expert_step=options.expert_step)
+    selected = options.expert_int8_layers
+    if len(set(selected)) != len(selected) or any(
+        not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < args.n_layers
+        for i in selected
+    ):
+        raise ValueError(
+            f"expert_int8_layers must contain unique layer IDs in [0, {args.n_layers})"
+        )
+    scope = QuantScope(expert_step=options.expert_step, expert_int8_layers=selected)
     writer = CheckpointWriter(save_dir)
     device = torch.device(options.device)
     stream = transforms.make_stream_rotation(args.dim)
@@ -790,6 +819,7 @@ def run_pipeline(
         "options": {
             **asdict(options),
             "expert_devices": list(options.expert_devices),
+            "expert_int8_layers": list(selected),
             "software_mxfp": reference.software_mxfp,
         },
         "layers": [asdict(item) for item in reports],

@@ -48,7 +48,7 @@ from llmcompressor.entrypoints.model_free.lifecycle import (
 DYNAMIC_INT8 = dict(
     num_bits=8, type="int", strategy="token", symmetric=True, dynamic=True
 )
-INT4_TARGET = r"^layers\.\d+\.ffn\.experts\.\d+\.(?:w1|w2|w3)$"
+EXPERT_TARGET = r"^layers\.{}\.ffn\.experts\.\d+\.(?:w1|w2|w3)$"
 INT8_TARGET = (
     r"^layers\.\d+\.(?:"
     r"attn\.wq_b"
@@ -70,12 +70,19 @@ class QuantScope:
     """Which modules are quantized and how."""
 
     expert_step: int = 50
+    expert_int8_layers: tuple[int, ...] = ()
     schemes: dict[str, QuantizationScheme] = field(init=False)
 
     def __post_init__(self) -> None:
+        w4_layers = r"\d+"
+        w8_targets = [f"re:{INT8_TARGET}"]
+        if self.expert_int8_layers:
+            selected = "|".join(map(str, self.expert_int8_layers))
+            w4_layers = rf"(?!(?:{selected})\.)\d+"
+            w8_targets.append("re:" + EXPERT_TARGET.format(f"(?:{selected})"))
         self.schemes = {
-            INT4_TARGET: QuantizationScheme(
-                targets=[f"re:{INT4_TARGET}"],
+            "routed_experts": QuantizationScheme(
+                targets=["re:" + EXPERT_TARGET.format(w4_layers)],
                 weights=QuantizationArgs(
                     num_bits=4,
                     type="int",
@@ -88,8 +95,8 @@ class QuantScope:
                 input_activations=QuantizationArgs(**DYNAMIC_INT8),
                 format="pack-quantized",
             ),
-            INT8_TARGET: QuantizationScheme(
-                targets=[f"re:{INT8_TARGET}"],
+            "w8a8": QuantizationScheme(
+                targets=w8_targets,
                 weights=QuantizationArgs(
                     num_bits=8,
                     type="int",
@@ -111,10 +118,7 @@ class QuantScope:
 
     def quantization_config(self) -> dict:
         config = QuantizationConfig(
-            config_groups={
-                "routed_experts": self.schemes[INT4_TARGET],
-                "w8a8": self.schemes[INT8_TARGET],
-            },
+            config_groups=self.schemes,
             ignore=[],
             quantization_status=QuantizationStatus.COMPRESSED,
             # The groups store their weights differently (packed INT4, INT8).

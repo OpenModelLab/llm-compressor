@@ -374,10 +374,38 @@ def test_pipeline_software_mxfp_matches_native_cpu(tiny_run, tmp_path):
         )
 
 
+def test_expert_int8_targets_are_disjoint():
+    scope = export.QuantScope(expert_int8_layers=(15, 39))
+    groups = scope.quantization_config()["config_groups"]
+    for layer in range(40):
+        for proj in ("w1", "w2", "w3"):
+            name = f"layers.{layer}.ffn.experts.0.{proj}"
+            assert [
+                group["weights"]["num_bits"]
+                for group in groups.values()
+                for target in group["targets"]
+                if export.match_name(name, target)
+            ] == [8 if layer in (15, 39) else 4]
+
+
 @requires_official
-@pytest.mark.parametrize("expert_search", ["w2", "full"])
+@pytest.mark.parametrize("layers", [(-1,), (5,), (1, 1)])
+def test_invalid_expert_int8_layers(tiny_run, tmp_path, layers):
+    native, _, _ = tiny_run
+    options = pipeline.PipelineOptions(expert_int8_layers=layers)
+    with pytest.raises(ValueError, match="expert_int8_layers"):
+        pipeline.run_pipeline(
+            native, _calibration_ids(native.args.vocab_size), tmp_path / "out", options
+        )
+    assert not (tmp_path / "out").exists()
+
+
+@requires_official
+@pytest.mark.parametrize(
+    "expert_search, int8_layers", [("w2", ()), ("full", ()), ("full", (1, 4))]
+)
 def test_pipeline_parallel_loading_and_expert_workers_match_sequential(
-    tiny_run, tmp_path, expert_search
+    tiny_run, tmp_path, expert_search, int8_layers
 ):
     """Reading ahead, threaded decoding and worker processes change where the work runs.
 
@@ -396,7 +424,9 @@ def test_pipeline_parallel_loading_and_expert_workers_match_sequential(
         return report, save_dir
 
     # One reading thread, nothing read ahead: the original sequential loading.
-    options = pipeline.PipelineOptions(expert_search=expert_search)
+    options = pipeline.PipelineOptions(
+        expert_search=expert_search, expert_int8_layers=int8_layers
+    )
     sequential_report, sequential_dir = run(
         "sequential", dataclasses.replace(options, load_workers=1, prefetch=False)
     )
@@ -421,6 +451,24 @@ def test_pipeline_parallel_loading_and_expert_workers_match_sequential(
                 assert losses[alpha] == min(losses.values())
     assert report["options"]["expert_devices"] == ["cpu", "cpu"]
     expected = _load(sequential_dir)
+    assert report["options"]["expert_int8_layers"] == list(int8_layers)
+    for layer in report["layers"]:
+        layer_id = layer["layer"]
+        if layer_id in int8_layers:
+            assert layer["experts_smoothed"] == 0
+            assert sum(layer["expert_tokens"]) > 0
+            assert all(alpha is None for alpha in layer["expert_alpha"])
+        for expert in range(len(layer["expert_tokens"])):
+            for proj in ("w1", "w2", "w3"):
+                name = f"layers.{layer_id}.ffn.experts.{expert}.{proj}"
+                assert f"{name}.weight_scale" in expected
+                if layer_id in int8_layers:
+                    assert expected[f"{name}.weight"].dtype == torch.int8
+                    assert f"{name}.weight_packed" not in expected
+                    assert f"{name}.weight_shape" not in expected
+                else:
+                    assert expected[f"{name}.weight_packed"].dtype == torch.int32
+                    assert f"{name}.weight" not in expected
     index = (sequential_dir / "model.safetensors.index.json").read_text()
     compare_dirs = [workers_dir]
     if expert_search == "w2":

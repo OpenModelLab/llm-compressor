@@ -15,7 +15,10 @@ official MXFP release, following the msModelSlim
 * routed experts INT4 (SSZ) with dynamic INT8 activations, ``attn.wq_b``,
   ``attn.indexer.wq_b`` and the shared experts INT8 with dynamic INT8
   activations. Routed INT4 codes are packed eight to an int32
-  (compressed-tensors ``pack-quantized``).
+  (compressed-tensors ``pack-quantized``). With ``--expert-int8-layers 15,39``,
+  all routed w1/w2/w3 in those zero-based layers skip INT4 smoothing and use
+  per-channel INT8 MinMax with dynamic INT8 activations. Omit the option to
+  keep all routed experts in INT4.
 
 The forward model is the reference implementation in the checkpoint's
 ``inference/`` folder (``transformers`` has no ``deepseek_v41`` model). One
@@ -121,6 +124,11 @@ def parse_args() -> argparse.Namespace:
         help="read each layer's weights when it is hydrated instead of one layer ahead",
     )
     parser.add_argument(
+        "--expert-int8-layers",
+        help="comma-separated zero-based layers whose routed experts use W8A8 "
+        "instead of W4A8 (e.g. 15,39; default: none)",
+    )
+    parser.add_argument(
         "--expert-search",
         choices=("w2", "full"),
         default="w2",
@@ -186,6 +194,14 @@ def parse_args() -> argparse.Namespace:
     if len(set(expert_devices)) != len(expert_devices):
         parser.error("--expert-devices must not repeat a device")
     args.expert_devices = expert_devices
+    try:
+        args.expert_int8_layers = (
+            tuple(map(int, args.expert_int8_layers.split(",")))
+            if args.expert_int8_layers is not None
+            else ()
+        )
+    except ValueError:
+        parser.error("--expert-int8-layers requires comma-separated integer IDs")
     if Path(args.save_dir).exists() and any(Path(args.save_dir).iterdir()):
         raise SystemExit(f"--save-dir must be empty or absent, got {args.save_dir}")
     return args
@@ -224,17 +240,18 @@ def main() -> None:
         expert_devices=args.expert_devices,
         min_expert_tokens=args.min_expert_tokens,
         expert_search=args.expert_search,
+        expert_int8_layers=args.expert_int8_layers,
     )
     report = pipeline.run_pipeline(
         reference, calibration_ids, args.save_dir, options, tokenizer=tokenizer
     )
 
-    smoothed = [layer for layer in report["layers"] if layer["experts_smoothed"]]
     print(
         json.dumps(
             {
                 "save_dir": args.save_dir,
-                "layers": len(smoothed),
+                "layers": len(report["layers"]),
+                "expert_int8_layers": args.expert_int8_layers,
                 "experts_smoothed": sum(
                     layer["experts_smoothed"] for layer in report["layers"]
                 ),
