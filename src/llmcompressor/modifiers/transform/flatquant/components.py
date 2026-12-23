@@ -1,9 +1,8 @@
-"""
-Core components for the FlatQuant transform: Kronecker-factored learnable
+"""Core components for the FlatQuant transform: Kronecker-factored learnable
 transformation matrices and fake quantizers used during calibration training.
 
 The transformation ``A`` applied to activations is factored as
-``A = kron(L, R) * diag(d)``, where ``L`` and ``R`` are orthogonal
+``A = diag(d) @ kron(L, R)`` for row-vector inputs, where ``L`` and ``R`` are
 (Cayley-parameterized) or directly-learnable invertible matrices and ``d``
 is a learnable diagonal. Applying ``A`` to the input of a linear layer and
 absorbing ``A^-T`` into its weights leaves the layer output unchanged, while
@@ -14,6 +13,11 @@ import math
 
 import torch
 import torch.nn as nn
+from compressed_tensors.quantization import QuantizationArgs
+from compressed_tensors.quantization.utils import (
+    calculate_qparams,
+    compute_dynamic_scales_and_zp,
+)
 
 __all__ = [
     "ActivationQuantizer",
@@ -28,6 +32,7 @@ __all__ = [
     "get_init_orthogonal",
     "invert_matrix",
     "round_ste",
+    "clip_activation",
 ]
 
 
@@ -36,6 +41,30 @@ def round_ste(x: torch.Tensor):
     Implement Straight-Through Estimator for rounding operation.
     """
     return (x.round() - x).detach() + x
+
+
+def clip_activation(x: torch.Tensor, ratio, symmetric: bool):
+    """Apply the same explicit clipping before native QDQ in train and eval.
+
+    Keeping clipping separate from scale computation makes it serializable as
+    an input transform, without replacing the native activation quantizer.
+
+    :param x: activations, clipped per token along the last dimension
+    :param ratio: clip ratio in ``(0, 1]``; ``1.0`` is the identity
+    :param symmetric: clip to ``[-m, m]`` instead of ``[xmin, xmax]``
+    """
+    if x.numel() == 0:
+        return x
+    if not torch.is_tensor(ratio):
+        ratio = torch.as_tensor(ratio, dtype=x.dtype, device=x.device)
+    # include zero in the range so that a token which is entirely positive
+    # (or entirely negative) is still clipped symmetrically around zero
+    xmin = x.amin(dim=-1, keepdim=True).clamp(max=0)
+    xmax = x.amax(dim=-1, keepdim=True).clamp(min=0)
+    if symmetric:
+        bound = torch.maximum(-xmin, xmax) * ratio
+        return torch.clamp(x, min=-bound, max=bound)
+    return torch.clamp(x, min=xmin * ratio, max=xmax * ratio)
 
 
 def get_init_scale(
@@ -63,7 +92,9 @@ def get_decompose_dim(n: int) -> tuple[int, int] | None:
     :param n: dimension of the transformation to decompose
     :return: (left_size, right_size) with left * right == n, or None
     """
-    if n <= 0:
+    if n <= 0 or n % 4 == 2:
+        # n == 2 (mod 4) has no a^2 - b^2 factorization; bail out immediately
+        # instead of scanning the whole search range
         return None
     a = math.isqrt(n)
     if a * a < n:
@@ -99,7 +130,24 @@ def invert_matrix(matrix: torch.Tensor) -> torch.Tensor:
     """
     dtype = matrix.dtype
     device = matrix.device
-    return matrix.to(torch.float64).inverse().to(dtype=dtype, device=device)
+    return (
+        matrix.to(device="cpu", dtype=torch.float64)
+        .inverse()
+        .to(dtype=dtype, device=device)
+    )
+
+
+def _safe_scale(scale: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """Move a scale to the input device and guard against exact zeros.
+
+    An all-zero token row (or an all-zero output channel) yields a zero scale,
+    which would turn ``x / scale`` into NaN/Inf. Only exact zeros are replaced
+    (with the smallest normal value of the scale dtype) so that legitimately
+    small scales are left untouched.
+    """
+    scale = scale.to(x.device)
+    eps = torch.finfo(scale.dtype).tiny
+    return torch.where(scale > 0, scale, torch.full_like(scale, eps))
 
 
 class SingleTransMatrix(nn.Module):
@@ -184,14 +232,16 @@ class SVDSingleTransMatrix(SingleTransMatrix):
 
     def __init__(self, size: int, direction: str = "right", diag_relu: bool = False):
         super().__init__(size, direction)
-        self.linear_u = nn.Linear(size, size, bias=False)
+        # V6: fp32 parameters — eliminates bf16 precision trap where
+        # updates to large values (d > 5) are rounded away by 7-bit mantissa.
+        self.linear_u = nn.Linear(size, size, bias=False, dtype=torch.float32)
         with torch.no_grad():
             self.linear_u.weight.copy_(get_init_orthogonal(size))
         self.linear_u = nn.utils.parametrizations.orthogonal(
             self.linear_u, orthogonal_map="cayley", use_trivialization=False
         )
 
-        self.linear_v = nn.Linear(size, size, bias=False)
+        self.linear_v = nn.Linear(size, size, bias=False, dtype=torch.float32)
         with torch.no_grad():
             self.linear_v.weight.copy_(get_init_orthogonal(size))
         self.linear_v = nn.utils.parametrizations.orthogonal(
@@ -202,11 +252,13 @@ class SVDSingleTransMatrix(SingleTransMatrix):
             beta = 1.0
             init_diag = math.log(math.exp(beta) - 1.0) / beta
             self.linear_diag = nn.Parameter(
-                init_diag * torch.ones(size), requires_grad=True
+                init_diag * torch.ones(size, dtype=torch.float32), requires_grad=True
             )
             self._diag_relu = nn.Softplus(beta=beta, threshold=20)
         else:
-            self.linear_diag = nn.Parameter(torch.ones(size), requires_grad=True)
+            self.linear_diag = nn.Parameter(
+                torch.ones(size, dtype=torch.float32), requires_grad=True
+            )
             self._diag_relu = None
 
     def get_diag(self) -> torch.Tensor:
@@ -218,6 +270,8 @@ class SVDSingleTransMatrix(SingleTransMatrix):
         if not self._eval_mode:
             orthog_u, orthog_v = self.linear_u.weight, self.linear_v.weight
             linear_diag = self.get_diag()
+            # V6: SVD clamp removed — fp32 params (23-bit mantissa) handle
+            # condition numbers up to 1e6 without overflow.
             orthog_u = orthog_u.to(linear_diag)
             orthog_v = orthog_v.to(linear_diag)
             if inv_t:
@@ -229,11 +283,16 @@ class SVDSingleTransMatrix(SingleTransMatrix):
         return self.matrix
 
     def reparameterize(self):
-        self.matrix = self.get_matrix()
-        self.matrix_inv_t = self.get_matrix(inv_t=True)
+        if self._eval_mode:
+            return
+        # detach + clone: assigning a computed tensor keeps `matrix` a buffer
+        # and avoids retaining the autograd graph of the parameterization
+        self.matrix = self.get_matrix().detach().clone()
+        self.matrix_inv_t = self.get_matrix(inv_t=True).detach().clone()
         del self.linear_u
         del self.linear_diag
         del self.linear_v
+        self._eval_mode = True
 
 
 class InvSingleTransMatrix(SingleTransMatrix):
@@ -260,25 +319,44 @@ class InvSingleTransMatrix(SingleTransMatrix):
         return self.matrix
 
     def reparameterize(self):
-        self.matrix = self.trans_linear.weight
-        self.matrix_inv_t = invert_matrix(self.trans_linear.weight).T
+        if self._eval_mode:
+            return
+        weight = self.trans_linear.weight
+        # NOTE: must detach/clone — assigning a Parameter to a name that is
+        # registered as a buffer makes nn.Module re-register it as a trainable
+        # Parameter, which would then show up in parameters()/state_dict() and
+        # keep accumulating gradients after the transform is frozen.
+        self.matrix = weight.detach().clone()
+        self.matrix_inv_t = invert_matrix(weight).T.detach().clone()
         del self.trans_linear
+        self._eval_mode = True
 
 
 class DiagonalTransMatrix(nn.Module):
     """
     A purely diagonal transformation. During calibration the diagonal is
-    learnable; after ``to_eval_mode`` it is set to None (expected to have
-    been absorbed into the weights of a preceding module).
+    learnable; after ``to_eval_mode`` it is a frozen buffer.
+
+    Freezing does NOT disable the diagonal: ``forward`` keeps applying it so
+    that weight absorption can still fold ``D^-T`` into the target weights
+    after ``to_eval_mode``. Once the diagonal has been folded into an upstream
+    (source) module, the caller MUST drop this factor (see
+    ``GeneralMatrixTrans.drop_diagonal``) or the diagonal would be applied
+    twice — once by the source module and once online.
     """
 
     def __init__(self, size: int, init_para: torch.Tensor | None = None):
         super().__init__()
         self.size = size
+        # V6: fp32 diagonal — prevents update freezing when d > 5 under bf16.
         if init_para is None:
-            self.diag_scale = nn.Parameter(torch.ones(size), requires_grad=True)
+            self.diag_scale = nn.Parameter(
+                torch.ones(size, dtype=torch.float32), requires_grad=True
+            )
         else:
-            self.diag_scale = nn.Parameter(init_para, requires_grad=True)
+            self.diag_scale = nn.Parameter(
+                init_para.to(torch.float32), requires_grad=True
+            )
 
     def __repr__(self):
         return f"{self.__class__.__name__}(size={self.size})"
@@ -286,27 +364,32 @@ class DiagonalTransMatrix(nn.Module):
     def forward(self, inp: torch.Tensor, inv_t: bool = False) -> torch.Tensor:
         if self.diag_scale is None:
             return inp
+        # No forward clamp: init is clamped in get_init_scale, and gradient
+        # clipping (max_norm=1.0) prevents runaway growth during training.
+        # A forward clamp would zero gradients for values outside the range,
+        # freezing the parameter at its (possibly extreme) init value.
         if inv_t:
             return inp / self.diag_scale.to(inp)
         return inp * self.diag_scale.to(inp)
 
     def reparameterize(self):
-        # diagonal is absorbed into preceding weights by the caller; the
-        # online transform no longer applies it
-        self.diag_scale = None
+        if isinstance(self.diag_scale, nn.Parameter):
+            diagonal = self.diag_scale.detach().clone()
+            del self.diag_scale
+            self.register_buffer("diag_scale", diagonal)
 
     def to_eval_mode(self):
         self.reparameterize()
 
     def get_save_params(self) -> dict:
-        return {}
+        return {"diag_scale": self.diag_scale}
 
 
 class GeneralMatrixTrans(nn.Module):
     """
     A general transformation of the form
     ``left_trans(right_trans(diag_trans(x)))``, i.e. mathematically
-    ``A = kron(L, R) * diag(d)`` acting on the flattened input.
+    ``A = diag(d) @ kron(L, R)`` acting on a row-vector input.
 
     :param left_size: size of the left (Kronecker) factor, applied to the
         second-to-last dim of the input
@@ -360,10 +443,22 @@ class GeneralMatrixTrans(nn.Module):
         if self.diag_trans is not None:
             self.diag_trans.to_eval_mode()
 
+    def drop_diagonal(self):
+        """Detach the diagonal factor from the online transform.
+
+        Call this only AFTER the diagonal has been folded into the upstream
+        source module and the target weights have absorbed the full
+        ``(D R L)^-T``. Leaving the factor attached would apply ``D`` twice.
+        """
+        self.diag_trans = None
+
     def get_save_params(self) -> dict:
         return {
             **self.left_trans.get_save_params(),
             **self.right_trans.get_save_params(),
+            **(
+                self.diag_trans.get_save_params() if self.diag_trans is not None else {}
+            ),
         }
 
 
@@ -383,7 +478,7 @@ def _get_maxq(bits: int, sym: bool) -> torch.Tensor:
 
 
 def _sym_quant(x: torch.Tensor, scale: torch.Tensor, bits: int, is_signed: bool = True):
-    scale = scale.to(x.device)
+    scale = _safe_scale(scale, x)
     if is_signed:
         q_min, q_max = -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
     else:
@@ -403,13 +498,13 @@ def _sym_quant_dequant(x: torch.Tensor, scale: torch.Tensor, bits: int, is_signe
 def _asym_quant(
     x: torch.Tensor, scale: torch.Tensor, zero: torch.Tensor, bits: int, is_signed=True
 ):
-    scale = scale.to(x.device)
+    scale = _safe_scale(scale, x)
     zero = zero.to(x.device)
     if is_signed:
         q_min, q_max = -(2 ** (bits - 1)), 2 ** (bits - 1) - 1
     else:
         q_min, q_max = 0, 2**bits - 1
-    q = torch.clamp(round_ste(x / scale) + zero, q_min, q_max)
+    q = torch.clamp(round_ste(x / scale + zero.to(x.dtype)), q_min, q_max)
     return q, scale, zero
 
 
@@ -438,6 +533,8 @@ class ActivationQuantizer(nn.Module):
 
     def __init__(self, bits: int, sym: bool = False, lac: bool = False, is_signed=True):
         super().__init__()
+        if not is_signed:
+            raise ValueError("FlatQuant supports native signed integer quantization")
         self.bits = bits
         self.q_max, self.q_min = _get_qmin_qmax(bits, sym)
         self.sym = sym
@@ -468,11 +565,13 @@ class ActivationQuantizer(nn.Module):
             self.register_buffer("clip_factor", clip_factor)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self.bits == 16 or not self.enable:
+        if self.bits == 16 or not self.enable or x.numel() == 0:
             return x
         return self.fake_quant(x)
 
     def fake_quant(self, x: torch.Tensor) -> torch.Tensor:
+        if self.lac:
+            x = clip_activation(x, self.get_clip_ratio().to(x), self.sym)
         x_dtype = x.dtype
         scale, zero = self.get_scale_zero(x)
         if self.sym:
@@ -489,32 +588,17 @@ class ActivationQuantizer(nn.Module):
         return None
 
     def get_scale_zero(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        q_max = self.q_max.to(x)
-        init_shape = x.shape
-        reshaped_x = x.reshape((-1, x.shape[-1]))
-        xmax, xmin = reshaped_x.amax(1, keepdim=True), reshaped_x.amin(1, keepdim=True)
-        tmp = torch.zeros_like(xmax)
-        xmax, xmin = torch.maximum(xmax, tmp), torch.minimum(xmin, tmp)
-
-        if self.lac:
-            clip_ratio = self.sigmoid(self.clip_factor).to(xmax)
-            xmax = xmax * clip_ratio
-            xmin = xmin * clip_ratio
-
-        if self.sym:
-            xmax = torch.maximum(torch.abs(xmin), xmax)
-            scale = xmax / q_max
-            scale = scale.repeat(1, reshaped_x.shape[-1]).reshape(init_shape)
-            zero = torch.zeros_like(scale)
-        else:
-            scale = (xmax - xmin) / q_max
-            zero = torch.round(-xmin / scale)
-            if self.is_signed:
-                zero = zero - 2 ** (self.bits - 1)
-            scale = scale.repeat(1, reshaped_x.shape[-1]).reshape(init_shape)
-            zero = zero.repeat(1, reshaped_x.shape[-1]).reshape(init_shape)
-
-        return scale, zero
+        return compute_dynamic_scales_and_zp(
+            x,
+            QuantizationArgs(
+                num_bits=self.bits,
+                type="int",
+                symmetric=self.sym,
+                strategy="token",
+                dynamic=True,
+            ),
+            self,
+        )
 
 
 class WeightQuantizer(nn.Module):
@@ -542,6 +626,8 @@ class WeightQuantizer(nn.Module):
         is_signed: bool = True,
     ):
         super().__init__()
+        if not is_signed:
+            raise ValueError("FlatQuant supports native signed integer quantization")
         self.register_buffer("maxq", torch.tensor(0))
         self.register_buffer("scale", torch.zeros(out_size, 1))
         self.register_buffer("zero", torch.zeros(out_size, 1))
@@ -605,19 +691,19 @@ class WeightQuantizer(nn.Module):
         # per-channel statistics over the flattened weight
         x = x.flatten(1)
 
-        tmp = torch.zeros(x.shape[0], device=dev)
+        tmp = torch.zeros(x.shape[0], device=dev, dtype=x.dtype)
         xmin = torch.minimum(x.min(1)[0], tmp)
         xmax = torch.maximum(x.max(1)[0], tmp)
 
-        if self.sym:
-            xmax = torch.maximum(torch.abs(xmin), xmax).clamp(min=1e-5)
-            self.scale = xmax / self.maxq
-            self.zero = torch.zeros_like(self.scale)
-        else:
-            self.scale = (xmax - xmin).clamp(min=1e-5) / self.maxq
-            self.zero = torch.round(-xmin / self.scale)
-            if self.is_signed:
-                self.zero = self.zero - 2 ** (self.bits - 1)
+        scale, zero = calculate_qparams(
+            xmin,
+            xmax,
+            QuantizationArgs(num_bits=self.bits, type="int", symmetric=self.sym),
+        )
+        # an all-zero output channel yields a zero scale; guard it here so that
+        # ready() does not hard-fail and quantize() does not divide by zero
+        self.scale = _safe_scale(scale, x)
+        self.zero = zero.to(dev)
 
         shape_ = [-1] + [1] * (len(shape) - 1)
         self.scale = self.scale.reshape(shape_)
@@ -633,9 +719,9 @@ class WeightQuantizer(nn.Module):
                     "WeightQuantizer is not ready, please call find_params first."
                 )
             if self.sym:
-                return _sym_quant_dequant(
-                    x, self.scale, self.bits, self.is_signed
-                ).to(x_dtype)
+                return _sym_quant_dequant(x, self.scale, self.bits, self.is_signed).to(
+                    x_dtype
+                )
             return _asym_quant_dequant(
                 x, self.scale, self.zero, self.bits, self.is_signed
             ).to(x_dtype)
