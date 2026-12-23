@@ -957,17 +957,6 @@ class FlatQuantModifier(Modifier):
                 self._unpatch_unit(unit)
                 raise
 
-            # DIAG-CHECK: print diagonal stats after training, before absorption
-            for mapping in unit.mappings:
-                trans = mapping.trans
-                if trans.diag_trans is not None and trans.diag_trans.diag_scale is not None:
-                    d = trans.diag_trans.diag_scale.data
-                    logger.info(
-                        f"DIAG-CHECK {unit.parent_name}: "
-                        f"min={d.min():.6f} max={d.max():.6f} "
-                        f"mean={d.mean():.6f} extreme={(d.abs() > 20).sum().item()}"
-                    )
-
             # 4. absorption
             with torch.no_grad():
                 self._absorb_unit(unit)
@@ -1325,20 +1314,13 @@ class FlatQuantModifier(Modifier):
                     module.in_features,
                 )
                 left_matrix, right_matrix = torch.eye(left), torch.eye(right)
-                diagonal = torch.ones(module.in_features)
             elif isinstance(trans, GeneralMatrixTrans):
                 left_matrix = trans.left_trans.get_matrix().detach()
                 right_matrix = trans.right_trans.get_matrix().detach()
-                diagonal = (
-                    trans.diag_trans.diag_scale.detach()
-                    if trans.diag_trans is not None
-                    else torch.ones(module.in_features)
-                )
             else:
                 # The across-head factor of a supported v_proj -> o_proj pair.
                 left_matrix = trans.get_matrix().detach()
                 right_matrix = torch.eye(module.in_features // trans.size)
-                diagonal = torch.ones(module.in_features)
             ratio = quantizer.get_clip_ratio().detach() if clipped else torch.ones(1)
             groups[key] = TransformScheme(
                 type="flatquant" if quantizer.sym else "flatquant-asymmetric",
